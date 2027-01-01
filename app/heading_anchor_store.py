@@ -150,10 +150,10 @@ def _read_object_body(key):
     try:
         response = client.get_object(Bucket='wiki', Key=key)
     except KeyError:
-        return None
+        raise TransientStorageError('object read failed') from None
     except ClientError as exc:
         code = str(((exc.response or {}).get('Error') or {}).get('Code', ''))
-        if code in ('NoSuchKey', '404', 'NotFound'):
+        if code == 'NoSuchKey':
             return None
         raise TransientStorageError('object read failed') from None
     except (BotoCoreError, OSError, TimeoutError):
@@ -221,19 +221,7 @@ def _backfill_batch(c, batch_size):
             'FROM note_heading_anchor_backfill WHERE id=1 FOR UPDATE'
         ).fetchone()
     if state is not None and state['completed']:
-        return {
-            'processed': 0,
-            'seeded': 0,
-            'completed': True,
-            'last_workspace_id': (
-                str(state['last_workspace_id'])
-                if state['last_workspace_id'] is not None else None
-            ),
-            'last_note_id': (
-                str(state['last_note_id'])
-                if state['last_note_id'] is not None else None
-            ),
-        }
+        return _completed_backfill(state)
     if state is not None and state['last_workspace_id'] is not None:
         rows = c.execute(
             'SELECT workspace_id,id,rev FROM notes '
@@ -301,6 +289,22 @@ def backfill_heading_anchor_intents(batch_size=None):
         return continue_backfill_in_transaction(c, batch_size)
 
 
+def _completed_backfill(state):
+    return {
+        'processed': 0,
+        'seeded': 0,
+        'completed': True,
+        'last_workspace_id': (
+            str(state['last_workspace_id'])
+            if state['last_workspace_id'] is not None else None
+        ),
+        'last_note_id': (
+            str(state['last_note_id'])
+            if state['last_note_id'] is not None else None
+        ),
+    }
+
+
 def continue_backfill_in_transaction(c, batch_size=None):
     """Run one short, restartable backfill batch on an existing connection."""
     size = BACKFILL_BATCH_SIZE if batch_size is None else batch_size
@@ -311,7 +315,20 @@ def continue_backfill_in_transaction(c, batch_size=None):
     ).fetchone()['present']
     if present is None:
         return None
+    # Fast path: completed backfill reads never acquire POLICY_LOCK or row locks.
+    state = c.execute(
+        'SELECT last_workspace_id,last_note_id,completed '
+        'FROM note_heading_anchor_backfill WHERE id=1'
+    ).fetchone()
+    if state is not None and state['completed']:
+        return _completed_backfill(state)
     c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+    state = c.execute(
+        'SELECT last_workspace_id,last_note_id,completed '
+        'FROM note_heading_anchor_backfill WHERE id=1'
+    ).fetchone()
+    if state is not None and state['completed']:
+        return _completed_backfill(state)
     return _backfill_batch(c, size)
 
 

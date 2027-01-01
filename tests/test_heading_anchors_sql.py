@@ -44,9 +44,32 @@ class HeadingFakeS3:
     def get_object(self, **kw):
         key = kw.get('Key')
         if key not in self.objects:
-            raise KeyError(key)
+            raise ClientError(
+                {'Error': {'Code': 'NoSuchKey'},
+                 'ResponseMetadata': {'HTTPStatusCode': 404}},
+                'GetObject',
+            )
         data = self.objects[key]
         return {'Body': io.BytesIO(data), 'ContentLength': len(data)}
+
+
+class RecordingDB:
+    def __init__(self, factory, statements):
+        self.factory = factory
+        self.statements = statements
+        self.fixture = None
+
+    def __enter__(self):
+        self.fixture = self.factory()
+        self.fixture.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self.fixture.__exit__(*args)
+
+    def execute(self, sql, args=None):
+        self.statements.append((str(sql), args))
+        return self.fixture.execute(sql, args)
 
 
 class ShortObjectStream:
@@ -631,6 +654,30 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 'WHERE s.workspace_id=n.workspace_id AND s.note_id=n.id '
                 'AND s.evaluated_rev=n.rev)'
             ).fetchone()['n'], 0)
+        # Completed backfill fast path: ordinary GETs take no exclusive policy
+        # lock and no FOR UPDATE on the cursor row.
+        anchor = response.json()['headings'][0]['anchor_id']
+        statements = []
+        with patch.object(
+            heading_anchor_store, 'db',
+            lambda: RecordingDB(self.db, statements),
+        ), patch.object(
+            heading_anchor_store, '_backfill_batch',
+            side_effect=AssertionError('completed backfill must not run a batch'),
+        ):
+            for path in (
+                f'/api/notes/{request_id}/headings',
+                f'/api/notes/{request_id}/headings/{anchor}',
+                f'/api/notes/{request_id}/section-backlinks',
+            ):
+                ordinary = self.http(OWNER, 'GET', path)
+                self.assertEqual(ordinary.status_code, 200, ordinary.text)
+        self.assertFalse(any(
+            'pg_advisory_xact_lock' in sql.lower() for sql, _args in statements
+        ))
+        self.assertFalse(any(
+            'for update' in sql.lower() for sql, _args in statements
+        ))
 
     # ---- headings, gate, CSRF, offsets --------------------------------
     def test_headings_gate_csrf_korean_nfd_bom_crlf_duplicates_and_pending(self):
@@ -1253,34 +1300,42 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             200,
         )
 
-        # A bucket-level 404 is not confirmed key absence: keep pending and recover.
-        bucket = self.save_note('# B\nold\n')
-        old_b = self.anchor_for(bucket, 'B')
-        self.update_note(bucket, '# B\nnew\n')
-        bucket_error = ClientError(
-            {'Error': {'Code': 'NoSuchBucket'},
-             'ResponseMetadata': {'HTTPStatusCode': 404}},
-            'GetObject',
-        )
-        with patch.object(self.fake_s3, 'get_object', side_effect=bucket_error):
-            pending_bucket = self.http(
-                OWNER, 'GET', f'/api/notes/{bucket}/headings',
-            )
-        self.assertEqual(pending_bucket.status_code, 202, pending_bucket.text)
-        with self.db() as c:
-            self.assertEqual(int(c.execute(
-                'SELECT evaluated_rev FROM note_heading_anchor_status WHERE note_id=%s',
-                (bucket,),
-            ).fetchone()['evaluated_rev']), 1)
-            self.assertEqual(c.execute(
-                'SELECT count(*) AS n FROM note_heading_anchor_intents '
-                'WHERE note_id=%s AND rev=2', (bucket,),
-            ).fetchone()['n'], 1)
-        recovered_bucket = self.http(OWNER, 'GET', f'/api/notes/{bucket}/headings')
-        self.assertEqual(recovered_bucket.status_code, 200, recovered_bucket.text)
-        self.assertEqual(
-            recovered_bucket.json()['headings'][0]['anchor_id'], old_b,
-        )
+        # Generic/bucket 404 and NotFound codes are inconclusive, not key loss.
+        for error_code in ('NoSuchBucket', '404', 'NotFound'):
+            with self.subTest(error_code=error_code):
+                bucket = self.save_note('# B\nold\n')
+                old_b = self.anchor_for(bucket, 'B')
+                self.update_note(bucket, '# B\nnew\n')
+                bucket_error = ClientError(
+                    {'Error': {'Code': error_code},
+                     'ResponseMetadata': {'HTTPStatusCode': 404}},
+                    'GetObject',
+                )
+                with patch.object(self.fake_s3, 'get_object', side_effect=bucket_error):
+                    pending_bucket = self.http(
+                        OWNER, 'GET', f'/api/notes/{bucket}/headings',
+                    )
+                self.assertEqual(pending_bucket.status_code, 202, pending_bucket.text)
+                with self.db() as c:
+                    self.assertEqual(int(c.execute(
+                        'SELECT evaluated_rev FROM note_heading_anchor_status '
+                        'WHERE note_id=%s', (bucket,),
+                    ).fetchone()['evaluated_rev']), 1)
+                    self.assertEqual(c.execute(
+                        'SELECT count(*) AS n FROM note_heading_anchor_intents '
+                        'WHERE note_id=%s AND rev=2', (bucket,),
+                    ).fetchone()['n'], 1)
+                    self.assertEqual(c.execute(
+                        'SELECT state FROM note_heading_anchors '
+                        'WHERE note_id=%s AND anchor_id=%s', (bucket, old_b),
+                    ).fetchone()['state'], 'live')
+                recovered_bucket = self.http(
+                    OWNER, 'GET', f'/api/notes/{bucket}/headings',
+                )
+                self.assertEqual(recovered_bucket.status_code, 200, recovered_bucket.text)
+                self.assertEqual(
+                    recovered_bucket.json()['headings'][0]['anchor_id'], old_b,
+                )
 
         # A truncated stream is retryable too, closes its stream, and preserves ID.
         short = self.save_note('# S\nold\n')
@@ -1343,6 +1398,141 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         retired = self.http(OWNER, 'GET', f'/api/notes/{missing}/headings/{old_m}')
         self.assertEqual(retired.status_code, 410)
         self.assertEqual(retired.json()['state'], 'ambiguous')
+
+    def test_crossing_move_prepend_and_pure_parent_rename_api(self):
+        crossing = self.save_note('# B\nb\n# A\nold\n# C\nc\n# D\nd\n# E\ne\n')
+        crossing_heads = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(crossing)['headings']
+        }
+        self.update_note(
+            crossing, '# D\nd\n# A\nunrelated\n# B\nb\n# C\nc\n# E\ne\n',
+        )
+        crossing_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(crossing)['headings']
+        }
+        self.assertNotEqual(crossing_after['A'], crossing_heads['A'])
+        retired = self.http(
+            OWNER, 'GET',
+            f'/api/notes/{crossing}/headings/{crossing_heads["A"]}',
+        )
+        self.assertEqual(retired.status_code, 410)
+        self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        prepended = self.save_note('# B\nb\n# A\nold\n# C\nc\n')
+        prepended_a = self.anchor_for(prepended, 'A')
+        self.update_note(prepended, '# New\nn\n# B\nb\n# A\nedited\n# C\nc\n')
+        prepended_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(prepended)['headings']
+        }
+        self.assertEqual(prepended_after['A'], prepended_a)
+        self.assertEqual(
+            self.http(
+                OWNER, 'GET', f'/api/notes/{prepended}/headings/{prepended_a}',
+            ).status_code, 200,
+        )
+
+        top_rename = self.save_note('# P\n## X\nalpha\n## Y\nbeta\n')
+        top_before = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(top_rename)['headings']
+        }
+        self.update_note(top_rename, '# Renamed\n## X\nalpha\n## Y\nbeta\n')
+        top_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(top_rename)['headings']
+        }
+        self.assertEqual(top_after['Renamed'], top_before['P'])
+        self.assertEqual(top_after['X'], top_before['X'])
+        self.assertEqual(top_after['Y'], top_before['Y'])
+
+        nested_rename = self.save_note(
+            '# Book\nbook\n## P\n### X\nalpha\n### Y\nbeta\n'
+        )
+        nested_before = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(nested_rename)['headings']
+        }
+        self.update_note(
+            nested_rename,
+            '# Book\nbook\n## Renamed\n### X\nalpha\n### Y\nbeta\n',
+        )
+        nested_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(nested_rename)['headings']
+        }
+        self.assertEqual(nested_after['Book'], nested_before['Book'])
+        self.assertEqual(nested_after['Renamed'], nested_before['P'])
+        self.assertEqual(nested_after['X'], nested_before['X'])
+        self.assertEqual(nested_after['Y'], nested_before['Y'])
+
+    def test_deep_nested_split_merge_and_outer_ancestors_api(self):
+        nested_cases = [
+            ['Root'],
+            ['Book', 'Root'],
+            ['Library', 'Book', 'Root'],
+        ]
+        for wrappers in nested_cases:
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                p_heading = f'{"#" * p_level} P\npbody\n'
+                x_heading = f'{"#" * child_level} X\nalpha\n'
+                q_heading = f'{"#" * p_level} Q\nqbody\n'
+                y_heading = f'{"#" * child_level} Y\nbeta\n'
+                split_old = prefix + p_heading + x_heading + y_heading
+                split_new = prefix + p_heading + x_heading + q_heading + y_heading
+
+                note = self.save_note(split_old)
+                before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(note)['headings']
+                }
+                self.update_note(note, split_new)
+                after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(note)['headings']
+                }
+                for name in wrappers:
+                    self.assertEqual(after[name], before[name])
+                self.assertEqual(after['X'], before['X'])
+                self.assertEqual(after['Y'], before['Y'])
+                self.assertNotEqual(after['P'], before['P'])
+                self.assertNotEqual(after['Q'], before['P'])
+                retired_p = self.http(
+                    OWNER, 'GET', f'/api/notes/{note}/headings/{before["P"]}',
+                )
+                self.assertEqual(retired_p.status_code, 410)
+                self.assertEqual(retired_p.json()['state'], 'ambiguous')
+
+                merge_note = self.save_note(split_new)
+                merge_before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(merge_note)['headings']
+                }
+                self.update_note(merge_note, split_old)
+                merge_after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(merge_note)['headings']
+                }
+                for name in wrappers:
+                    self.assertEqual(merge_after[name], merge_before[name])
+                self.assertEqual(merge_after['X'], merge_before['X'])
+                self.assertEqual(merge_after['Y'], merge_before['Y'])
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                for old_key in ('P', 'Q'):
+                    retired = self.http(
+                        OWNER, 'GET',
+                        f'/api/notes/{merge_note}/headings/{merge_before[old_key]}',
+                    )
+                    self.assertEqual(retired.status_code, 410)
+                    self.assertEqual(retired.json()['state'], 'ambiguous')
 
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):

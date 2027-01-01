@@ -210,6 +210,148 @@ class HeadingLineageTests(unittest.TestCase):
         self.assertIn(('group', 'ambiguous'), retired)
         self.assertIn(('child', 'ambiguous'), retired)
 
+    def test_rewritten_crossing_move_and_prepended_in_place_edit(self):
+        old = parse_headings(
+            '# B\nb\n# A\nold\n# C\nc\n# D\nd\n# E\ne\n'
+        )
+        new = parse_headings(
+            '# D\nd\n# A\nunrelated\n# B\nb\n# C\nc\n# E\ne\n'
+        )
+        decision = reconcile_lineage(
+            old, anchors_for(old, ['b', 'a', 'c', 'd', 'e']), new,
+        )
+        by_title = {
+            new.headings[m.heading_index].title: m.anchor_id
+            for m in decision.new_headings
+        }
+        self.assertIsNone(by_title['A'])
+        self.assertIn(
+            ('a', 'ambiguous'),
+            [(r.anchor_id, r.state) for r in decision.retired],
+        )
+
+        prepended_old = parse_headings('# B\nb\n# A\nold\n# C\nc\n')
+        prepended_new = parse_headings(
+            '# New\nn\n# B\nb\n# A\nedited\n# C\nc\n'
+        )
+        prepended = reconcile_lineage(
+            prepended_old,
+            anchors_for(prepended_old, ['b', 'a', 'c']),
+            prepended_new,
+        )
+        by_title = {
+            prepended_new.headings[m.heading_index].title: m.anchor_id
+            for m in prepended.new_headings
+        }
+        self.assertEqual(by_title['A'], 'a')
+        self.assertIsNone(by_title['New'])
+        self.assertEqual(prepended.retired, ())
+
+    def test_deep_nested_split_and_merge_preserve_outer_ancestors_and_children(self):
+        nested_cases = [
+            ['Root'],
+            ['Book', 'Root'],
+            ['Library', 'Book', 'Root'],
+        ]
+        for wrappers in nested_cases:
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+
+                p_heading = f'{"#" * p_level} P\npbody\n'
+                x_heading = f'{"#" * child_level} X\nalpha\n'
+                q_heading = f'{"#" * p_level} Q\nqbody\n'
+                y_heading = f'{"#" * child_level} Y\nbeta\n'
+                split_old_text = prefix + p_heading + x_heading + y_heading
+                split_new_text = (
+                    prefix + p_heading + x_heading + q_heading + y_heading
+                )
+
+                old_split = parse_headings(split_old_text)
+                new_split = parse_headings(split_new_text)
+                old_ids = {h.title: f'id-{h.title}' for h in old_split.headings}
+                split = reconcile_lineage(
+                    old_split,
+                    anchors_for(old_split, [old_ids[h.title] for h in old_split.headings]),
+                    new_split,
+                )
+                split_by_title = {
+                    new_split.headings[m.heading_index].title: m.anchor_id
+                    for m in split.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(split_by_title[name], f'id-{name}')
+                self.assertEqual(split_by_title['X'], 'id-X')
+                self.assertEqual(split_by_title['Y'], 'id-Y')
+                self.assertIsNone(split_by_title['P'])
+                self.assertIsNone(split_by_title['Q'])
+                self.assertEqual(
+                    [(r.anchor_id, r.state, r.reason) for r in split.retired],
+                    [('id-P', 'ambiguous', 'split')],
+                )
+
+                old_merge = parse_headings(split_new_text)
+                new_merge = parse_headings(split_old_text)
+                old_merge_ids = [
+                    f'id-{h.title}' for h in old_merge.headings
+                ]
+                merged = reconcile_lineage(
+                    old_merge, anchors_for(old_merge, old_merge_ids), new_merge,
+                )
+                merged_by_title = {
+                    new_merge.headings[m.heading_index].title: m.anchor_id
+                    for m in merged.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(merged_by_title[name], f'id-{name}')
+                self.assertEqual(merged_by_title['X'], 'id-X')
+                self.assertEqual(merged_by_title['Y'], 'id-Y')
+                self.assertIsNone(merged_by_title['P'])
+                retired = {
+                    (r.anchor_id, r.state, r.reason) for r in merged.retired
+                }
+                self.assertEqual(retired, {
+                    ('id-P', 'ambiguous', 'merge'),
+                    ('id-Q', 'ambiguous', 'merge'),
+                })
+
+    def test_pure_parent_rename_preserves_all_ids_at_top_and_nested(self):
+        top_old = parse_headings(
+            '# P\n## X\nalpha\n## Y\nbeta\n'
+        )
+        top_new = parse_headings(
+            '# Renamed\n## X\nalpha\n## Y\nbeta\n'
+        )
+        top_decision = reconcile_lineage(
+            top_old, anchors_for(top_old, ['p', 'x', 'y']), top_new,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in top_decision.new_headings],
+            ['p', 'x', 'y'],
+        )
+        self.assertEqual(top_decision.retired, ())
+
+        nested_old = parse_headings(
+            '# Book\nbook\n## P\n### X\nalpha\n### Y\nbeta\n'
+        )
+        nested_new = parse_headings(
+            '# Book\nbook\n## Renamed\n### X\nalpha\n### Y\nbeta\n'
+        )
+        nested_decision = reconcile_lineage(
+            nested_old,
+            anchors_for(nested_old, ['book', 'p', 'x', 'y']),
+            nested_new,
+        )
+        self.assertEqual(
+            [m.anchor_id for m in nested_decision.new_headings],
+            ['book', 'p', 'x', 'y'],
+        )
+        self.assertEqual(nested_decision.retired, ())
+
     def test_nested_split_and_merge_below_shared_root(self):
         old_split = parse_headings(
             '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n'
