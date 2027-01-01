@@ -238,10 +238,6 @@ def _pending_response(note_id, rev=None):
                         headers={'Cache-Control': 'no-store'})
 
 
-def _sha256(raw: bytes) -> str:
-    return sha256(raw).hexdigest()
-
-
 def _check_read(scope, note_id):
     with db() as c:
         scope.authenticate(c)
@@ -377,7 +373,8 @@ def _assert_live_anchor(c, wid, target_note_id, target_anchor_id, target_rev):
     if (
         record is None
         or record['parser_version'] != PARSER_VERSION
-        or record['source_hash'] != _sha256(note['body'].encode('utf-8'))
+        or record['source_hash']
+        != sha256(note['body'].encode('utf-8')).hexdigest()
     ):
         raise HTTPException(409, 'Destination heading unavailable')
     return True

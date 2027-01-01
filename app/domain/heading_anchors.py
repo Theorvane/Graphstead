@@ -71,10 +71,6 @@ class LineageDecision:
     retired: tuple[RetiredAnchor, ...]
 
 
-def _sha256(raw: bytes) -> str:
-    return sha256(raw).hexdigest()
-
-
 def _split_lines(raw: bytes):
     lines = []
     start = 0
@@ -141,6 +137,25 @@ def _closes_fence(line: bytes, fence) -> bool:
     return rest[count:].strip(b' \t') == b''
 
 
+def _frontmatter_end(lines) -> int:
+    """Return the closing line index of leading closed YAML frontmatter."""
+    if not lines:
+        return -1
+
+    def view(index):
+        line_bytes = lines[index][1]
+        if index == 0 and line_bytes.startswith(_BOM):
+            line_bytes = line_bytes[len(_BOM):]
+        return line_bytes.strip()
+
+    if view(0) != b'---':
+        return -1
+    for index in range(1, len(lines)):
+        if view(index) in (b'---', b'...'):
+            return index
+    return -1
+
+
 def _is_setext_underline(line: bytes):
     lead = _leading_spaces(line)
     if lead is None:
@@ -201,10 +216,14 @@ def _can_be_setext_text(line: bytes) -> bool:
 def parse_headings(content: str | bytes) -> ParsedDocument:
     raw = content.encode('utf-8') if isinstance(content, str) else bytes(content)
     lines = _split_lines(raw)
+    metadata_end = _frontmatter_end(lines)
     found = []
     fence = None
     previous_text = None
     for index, (line_start, line_bytes, line_end) in enumerate(lines):
+        if index <= metadata_end:
+            previous_text = None
+            continue
         bom = len(_BOM) if index == 0 and line_bytes.startswith(_BOM) else 0
         logical = line_bytes[bom:]
         logical_start = line_start + bom
@@ -262,17 +281,33 @@ def parse_headings(content: str | bytes) -> ParsedDocument:
             end=item['end'],
             section_end=section_end,
             title=item['title'],
-            body_digest=_sha256(body),
+            body_digest=sha256(body).hexdigest(),
         ))
     return ParsedDocument(
         source=raw,
-        source_hash=_sha256(raw),
+        source_hash=sha256(raw).hexdigest(),
         headings=tuple(headings),
     )
 
 
+def ancestor_plan(doc: ParsedDocument):
+    parents = {}
+    stack = []
+    for heading in doc.headings:
+        while stack and doc.headings[stack[-1]].level >= heading.level:
+            stack.pop()
+        parents[heading.index] = stack[-1] if stack else None
+        stack.append(heading.index)
+    return parents
+
+
 def _document_units(doc: ParsedDocument):
-    """Return per-heading direct-content lines and document-unique word tokens."""
+    """Return distinctive subtree lines and word tokens per heading.
+
+    Repeated boilerplate shared by multiple headings is not transfer evidence.
+    Ancestor subtree units include unique direct units from their descendants.
+    """
+    parents = ancestor_plan(doc)
     lines_per_heading = []
     tokens_per_heading = []
     for heading in doc.headings:
@@ -292,21 +327,49 @@ def _document_units(doc: ParsedDocument):
             for token in line.split():
                 if any(char.isalnum() or char == '_' for char in token):
                     tokens.add(token)
-        lines_per_heading.append(frozenset(lines))
+        lines_per_heading.append(lines)
         tokens_per_heading.append(tokens)
+    line_counts = {}
+    for lines in lines_per_heading:
+        for line in lines:
+            line_counts[line] = line_counts.get(line, 0) + 1
     token_counts = {}
     for tokens in tokens_per_heading:
         for token in tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
+    subtree_lines = [
+        set(line for line in lines if line_counts[line] == 1)
+        for lines in lines_per_heading
+    ]
+    subtree_tokens = [
+        set(token for token in tokens if token_counts[token] == 1)
+        for tokens in tokens_per_heading
+    ]
+    for index in range(len(doc.headings) - 1, -1, -1):
+        parent = parents[index]
+        if parent is not None:
+            subtree_lines[parent].update(subtree_lines[index])
+            subtree_tokens[parent].update(subtree_tokens[index])
     return [
-        (
-            lines_per_heading[index],
-            frozenset(
-                token for token in tokens_per_heading[index]
-                if token_counts[token] == 1
-            ),
-        )
+        (frozenset(subtree_lines[index]), frozenset(subtree_tokens[index]))
         for index in range(len(doc.headings))
+    ]
+
+
+def _ancestor_indices(parents, index):
+    chain = []
+    current = parents[index]
+    while current is not None:
+        chain.append(current)
+        current = parents[current]
+    return chain
+
+
+def _top_level(parents, indices):
+    chosen = set(indices)
+    return [
+        index for index in indices
+        if not any(ancestor in chosen for ancestor in _ancestor_indices(parents, index))
     ]
 
 
@@ -378,14 +441,13 @@ def reconcile_lineage(
     new_bodies = [new_doc.body_bytes(h) for h in new_doc.headings]
     old_raw = [old_doc.heading_bytes(h) for h in old_doc.headings]
     new_raw = [new_doc.heading_bytes(h) for h in new_doc.headings]
-    old_titles = [h.title for h in old_doc.headings]
-    new_titles = [h.title for h in new_doc.headings]
-
+    old_parents = ancestor_plan(old_doc)
+    new_parents = ancestor_plan(new_doc)
     old_units = _document_units(old_doc)
     new_units = _document_units(new_doc)
 
-    # Detect one-to-many and many-to-one content transfers before ordinary
-    # matches. Affected predecessors become ambiguous and new headings fresh.
+    # Detect one-to-many and many-to-one subtree transfers before ordinary
+    # matches. Affected parents become ambiguous; new receiver parents are fresh.
     split_old = set()
     merge_old = set()
     transfer_new = set()
@@ -399,11 +461,12 @@ def reconcile_lineage(
                 for new_index in range(new_count)
                 if old_set & new_units[new_index][unit_kind]
             ]
-            if len(holders) >= 2 and not any(
+            top_holders = _top_level(new_parents, holders)
+            if len(top_holders) >= 2 and not any(
                 old_set <= new_units[new_index][unit_kind] for new_index in holders
             ):
                 split_old.add(old_index)
-                transfer_new.update(holders)
+                transfer_new.update(top_holders)
     for new_index in range(new_count):
         for unit_kind in (0, 1):
             new_set = new_units[new_index][unit_kind]
@@ -414,22 +477,35 @@ def reconcile_lineage(
                 for old_index in range(old_count)
                 if new_set & old_units[old_index][unit_kind]
             ]
-            if len(sources) >= 2 and not any(
+            top_sources = _top_level(old_parents, sources)
+            if len(top_sources) >= 2 and not any(
                 new_set <= old_units[old_index][unit_kind] for old_index in sources
             ):
-                merge_old.update(sources)
+                merge_old.update(top_sources)
                 transfer_new.add(new_index)
 
     old_transfer = split_old | merge_old
+    old_context = [
+        (
+            old_raw[old_parents[index]] if old_parents[index] is not None else None,
+            old_raw[index - 1] if index > 0 else None,
+        )
+        for index in range(old_count)
+    ]
+    new_context = [
+        (
+            new_raw[new_parents[index]] if new_parents[index] is not None else None,
+            new_raw[index - 1] if index > 0 else None,
+        )
+        for index in range(new_count)
+    ]
 
     candidates_by_old = {}
-    candidates_by_new = {}
 
     def add_candidate(old_index, new_index, reason):
         existing = candidates_by_old.setdefault(old_index, {}).get(new_index)
         chosen = existing or reason
         candidates_by_old[old_index][new_index] = chosen
-        candidates_by_new.setdefault(new_index, {})[old_index] = chosen
 
     old_raw_groups = {}
     for index, raw in enumerate(old_raw):
@@ -440,16 +516,19 @@ def reconcile_lineage(
     for raw, old_group in old_raw_groups.items():
         new_group = new_raw_groups.get(raw)
         if old_group and new_group and len(old_group) == 1 and len(new_group) == 1:
-            add_candidate(old_group[0], new_group[0], 'unchanged')
+            old_index = old_group[0]
+            new_index = new_group[0]
+            if old_context[old_index] == new_context[new_index]:
+                add_candidate(old_index, new_index, 'unchanged')
 
     old_body_groups = {}
     for index, body in enumerate(old_bodies):
         if body.strip(b' \t\r\n'):
-            old_body_groups.setdefault(_sha256(body), []).append(index)
+            old_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
     new_body_groups = {}
     for index, body in enumerate(new_bodies):
         if body.strip(b' \t\r\n'):
-            new_body_groups.setdefault(_sha256(body), []).append(index)
+            new_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
     for digest, old_group in old_body_groups.items():
         new_group = new_body_groups.get(digest)
         if (
@@ -489,13 +568,14 @@ def reconcile_lineage(
                 conflict_old.add(old_index)
                 continue
             accepted_old_to_new[old_index] = (new_index, reason)
-    accepted_new = {new_index for new_index, _reason in accepted_old_to_new.values()}
-    fresh_new = [index for index in range(new_count) if index not in accepted_new]
-
     accepted_new_to_old = {
         new_index: old_index
         for old_index, (new_index, _reason) in accepted_old_to_new.items()
     }
+    fresh_new = {
+        index for index in range(new_count) if index not in accepted_new_to_old
+    }
+
     new_headings = []
     for index in range(new_count):
         if index in accepted_new_to_old:
@@ -508,7 +588,6 @@ def reconcile_lineage(
             match = NewHeadingMatch(index, None, 'fresh')
         new_headings.append(match)
 
-    fresh_new_set = set(fresh_new)
     retired = []
     accepted_old_indices = set(accepted_old_to_new)
     for old_index in range(old_count):
@@ -525,18 +604,12 @@ def reconcile_lineage(
             retired.append(RetiredAnchor(anchor_id, 'ambiguous', 'conflict'))
             continue
         raw_group = old_raw_groups.get(old_raw[old_index], [])
-        body_group = old_body_groups.get(_sha256(old_bodies[old_index]), [])
+        body_group = old_body_groups.get(sha256(old_bodies[old_index]).hexdigest(), [])
         duplicate_evidence = len(raw_group) > 1 or len(body_group) > 1
         if duplicate_evidence:
             retired.append(RetiredAnchor(anchor_id, 'ambiguous', 'duplicate'))
             continue
-        lookalike = any(
-            new_raw[new_index] == old_raw[old_index]
-            or new_titles[new_index] == old_titles[old_index]
-            or new_bodies[new_index] == old_bodies[old_index]
-            for new_index in fresh_new_set
-        )
-        if lookalike or fresh_new:
+        if fresh_new:
             retired.append(RetiredAnchor(anchor_id, 'ambiguous', 'unresolved'))
         else:
             retired.append(RetiredAnchor(anchor_id, 'deleted', 'deleted'))

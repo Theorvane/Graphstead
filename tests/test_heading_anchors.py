@@ -79,18 +79,37 @@ class HeadingParserTests(unittest.TestCase):
             b'Title\n---',
         )
 
+    def test_closed_leading_frontmatter_is_skipped_with_bom_crlf_offsets(self):
+        prefix = '\ufeff---\r\ntitle: Example\r\n# Metadata\r\nFake Setext\r\n---\r\n'
+        body = prefix + '# Real\r\n\r\nAfter\r\n---\r\n'
+        doc = parse_headings(body)
+        self.assertEqual([h.title for h in doc.headings], ['Real', 'After'])
+        self.assertEqual([h.level for h in doc.headings], [1, 2])
+        expected_start = len(prefix.encode('utf-8'))
+        self.assertEqual(doc.headings[0].start, expected_start)
+        self.assertEqual(
+            doc.source[doc.headings[0].start:doc.headings[0].end],
+            b'# Real',
+        )
+        # An unclosed leading delimiter is ordinary Markdown, not frontmatter.
+        unclosed = parse_headings('---\n# Visible\n')
+        self.assertEqual([h.title for h in unclosed.headings], ['Visible'])
+
 
 class HeadingLineageTests(unittest.TestCase):
     def test_body_edit_reorder_rename_and_unique_subtree(self):
-        old = parse_headings('# Alpha\none\n# Beta\ntwo\n# Gamma\nthree')
+        old = parse_headings('# Alpha\none\n# Beta\ntwo\n# Gamma\nthree\n')
         old_anchors = anchors_for(old, ['a1', 'a2', 'a3'])
-        new = parse_headings('# Gamma\nthree edited\n# Beta\ntwo\n# Alpha\none')
+        new = parse_headings('# Gamma\nthree edited\n# Beta\ntwo\n# Alpha\none\n')
         decision = reconcile_lineage(old, old_anchors, new)
         self.assertEqual(
             [(m.heading_index, m.anchor_id) for m in decision.new_headings],
-            [(0, 'a3'), (1, 'a2'), (2, 'a1')],
+            [(0, None), (1, 'a2'), (2, 'a1')],
         )
-        self.assertEqual(decision.retired, ())
+        self.assertEqual(
+            [(r.anchor_id, r.state) for r in decision.retired],
+            [('a3', 'ambiguous')],
+        )
 
         renamed = parse_headings('# Uno\none\n# Beta\ntwo')
         old2 = parse_headings('# Alpha\none\n# Beta\ntwo')
@@ -98,14 +117,104 @@ class HeadingLineageTests(unittest.TestCase):
         self.assertEqual([m.anchor_id for m in d2.new_headings], ['a1', 'a2'])
         self.assertEqual(
             [m.match_reason for m in d2.new_headings],
-            ['subtree', 'unchanged'],
+            ['subtree', 'subtree'],
         )
+
+        # An unchanged heading at the same context keeps its ID across a body edit.
+        same_context_old = parse_headings('# A\nold\n# B\nstable\n')
+        same_context_new = parse_headings('# A\nnew\n# B\nstable\n')
+        same_context = reconcile_lineage(
+            same_context_old, anchors_for(same_context_old, ['a', 'b']),
+            same_context_new,
+        )
+        self.assertEqual([m.anchor_id for m in same_context.new_headings], ['a', 'b'])
+        self.assertEqual(same_context.new_headings[0].match_reason, 'unchanged')
 
         old3 = parse_headings('# Parent\nBody\n## Child\nC')
         new3 = parse_headings('# Renamed\nBody\n## Child\nC')
         d3 = reconcile_lineage(old3, anchors_for(old3, ['p', 'c']), new3)
         self.assertEqual([m.anchor_id for m in d3.new_headings], ['p', 'c'])
         self.assertEqual(d3.retired, ())
+
+    def test_moved_rewritten_heading_or_child_is_not_matched_by_title_line(self):
+        old = parse_headings('# A\nold\n# B\nstable\n')
+        new = parse_headings('# B\nstable\n# A\nunrelated\n')
+        decision = reconcile_lineage(old, anchors_for(old, ['a', 'b']), new)
+        self.assertEqual(
+            [(m.heading_index, m.anchor_id) for m in decision.new_headings],
+            [(0, 'b'), (1, None)],
+        )
+        self.assertEqual(
+            [(r.anchor_id, r.state) for r in decision.retired],
+            [('a', 'ambiguous')],
+        )
+
+        old_children = parse_headings(
+            '# Parent\npbody\n## Child\nold child body\n# Other\nqbody\n'
+        )
+        old_child = anchors_for(old_children, ['p', 'child', 'q'])[1]
+        new_children = parse_headings(
+            '# Parent\npbody\n# Other\nqbody\n## Child\nnew child body\n'
+        )
+        moved = reconcile_lineage(
+            old_children,
+            anchors_for(old_children, ['p', 'child', 'q']),
+            new_children,
+        )
+        new_child = next(m for m in moved.new_headings if m.heading_index == 2)
+        self.assertIsNone(new_child.anchor_id)
+        self.assertIn(
+            (old_child.anchor_id, 'ambiguous'),
+            [(r.anchor_id, r.state) for r in moved.retired],
+        )
+
+    def test_child_only_split_and_merge_retire_parents_and_keep_children(self):
+        old_split = parse_headings(
+            '# P\npbody\n## X\nxbody\n## Y\nybody\n'
+        )
+        ids = anchors_for(old_split, ['p', 'x', 'y'])
+        new_split = parse_headings(
+            '# P\npbody\n## X\nxbody\n# Q\nqbody\n## Y\nybody\n'
+        )
+        decision = reconcile_lineage(old_split, ids, new_split)
+        by_index = {m.heading_index: m for m in decision.new_headings}
+        self.assertIsNone(by_index[0].anchor_id)  # parent P fresh
+        self.assertEqual(by_index[1].anchor_id, 'x')  # child X retained
+        self.assertIsNone(by_index[2].anchor_id)  # peer Q fresh
+        self.assertEqual(by_index[3].anchor_id, 'y')  # child Y retained
+        self.assertEqual(
+            [(r.anchor_id, r.state, r.reason) for r in decision.retired],
+            [('p', 'ambiguous', 'split')],
+        )
+
+        old_merge = parse_headings(
+            '# P\npbody\n## X\nxbody\n# Q\nqbody\n## Y\nybody\n'
+        )
+        merge_ids = anchors_for(old_merge, ['p', 'x', 'q', 'y'])
+        new_merge = parse_headings(
+            '# P\npbody\n## X\nxbody\n## Y\nybody\n'
+        )
+        merged = reconcile_lineage(old_merge, merge_ids, new_merge)
+        merged_by_title = {
+            new_merge.headings[m.heading_index].title: m
+            for m in merged.new_headings
+        }
+        self.assertIsNone(merged_by_title['P'].anchor_id)  # merged parent fresh
+        self.assertEqual(merged_by_title['X'].anchor_id, 'x')
+        self.assertEqual(merged_by_title['Y'].anchor_id, 'y')
+        self.assertEqual(
+            {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+            {('p', 'ambiguous', 'merge'), ('q', 'ambiguous', 'merge')},
+        )
+
+    def test_shared_boilerplate_does_not_trigger_false_transfer(self):
+        old = parse_headings('# A\ncommon\none\n# B\ncommon\ntwo\n')
+        new = parse_headings('# A\ncommon\nedited\n# B\ncommon\ntwo\n')
+        decision = reconcile_lineage(
+            old, anchors_for(old, ['a', 'b']), new,
+        )
+        self.assertEqual([m.anchor_id for m in decision.new_headings], ['a', 'b'])
+        self.assertEqual(decision.retired, ())
 
     def test_duplicate_titles_never_match_by_title_or_ordinal(self):
         old = parse_headings('# Same\nAlpha\n# Same\nBeta')

@@ -1,13 +1,16 @@
 """Heading anchor schema, durable reconciliation intents and lineage publishing.
 
 Anchors are server-owned opaque UUIDs stored outside canonical Markdown. Revision
-mapping is reconciled fail-closed in revision order from verified immutable
-versions. Parsing and object-store reads happen outside exclusive POLICY_LOCK.
+mapping is reconciled fail-closed in strict adjacent revision order from verified
+immutable versions. Object-store reads and parsing happen outside exclusive
+POLICY_LOCK; only short SQL-only publication transactions hold it.
 """
 from __future__ import annotations
 
 from hashlib import sha256
 import uuid
+
+from botocore.exceptions import BotoCoreError, ClientError
 
 from .domain import heading_anchors as domain
 from .domain.heading_anchors import PARSER_VERSION
@@ -17,6 +20,12 @@ from .workspace_migration import POLICY_LOCK
 
 MAX_REVISION_BYTES = 262144
 DEFAULT_RECONCILE_LIMIT = 64
+BACKFILL_BATCH_SIZE = 128
+BACKFILL_MAX_BATCH_SIZE = 10000
+
+
+class TransientStorageError(RuntimeError):
+    """A retryable object-store read failure; keep intent and last state."""
 
 
 def migrate_v46(c):
@@ -93,8 +102,7 @@ CREATE TABLE IF NOT EXISTS note_heading_anchor_intents(
   PRIMARY KEY(workspace_id,note_id,rev),
   FOREIGN KEY(workspace_id,note_id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE
 );
-CREATE INDEX IF NOT EXISTS note_heading_anchor_intents_order
-  ON note_heading_anchor_intents(workspace_id,note_id,rev);
+DROP INDEX IF EXISTS note_heading_anchor_intents_order;
 CREATE TABLE IF NOT EXISTS note_heading_anchor_status(
   workspace_id uuid NOT NULL,
   note_id uuid NOT NULL,
@@ -104,6 +112,16 @@ CREATE TABLE IF NOT EXISTS note_heading_anchor_status(
   PRIMARY KEY(workspace_id,note_id),
   FOREIGN KEY(workspace_id,note_id) REFERENCES notes(workspace_id,id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS note_heading_anchor_backfill(
+  id int PRIMARY KEY CHECK(id=1),
+  last_workspace_id uuid,
+  last_note_id uuid,
+  completed boolean NOT NULL DEFAULT false,
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  CHECK((last_workspace_id IS NULL AND last_note_id IS NULL)
+     OR (last_workspace_id IS NOT NULL AND last_note_id IS NOT NULL))
+);
+INSERT INTO note_heading_anchor_backfill(id) VALUES(1) ON CONFLICT (id) DO NOTHING;
 CREATE OR REPLACE FUNCTION enqueue_heading_anchor_intent() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP='INSERT' OR NEW.rev IS DISTINCT FROM OLD.rev THEN
@@ -119,44 +137,156 @@ CREATE TRIGGER heading_anchor_intent_insert AFTER INSERT ON notes
 DROP TRIGGER IF EXISTS heading_anchor_intent_update ON notes;
 CREATE TRIGGER heading_anchor_intent_update AFTER UPDATE OF rev ON notes
   FOR EACH ROW EXECUTE FUNCTION enqueue_heading_anchor_intent();
-INSERT INTO note_heading_anchor_intents(workspace_id,note_id,rev)
-SELECT n.workspace_id,n.id,n.rev FROM notes n
-WHERE NOT EXISTS (
-  SELECT 1 FROM note_heading_anchor_status s
-  WHERE s.workspace_id=n.workspace_id AND s.note_id=n.id AND s.evaluated_rev=n.rev
-)
-ON CONFLICT (workspace_id,note_id,rev) DO NOTHING;
 """)
-
-
-def _sha256(raw: bytes) -> str:
-    return sha256(raw).hexdigest()
+    # Install the trigger transactionally, then seed only one bounded, resumable
+    # batch under this short migration transaction; later batches use the cursor.
+    _backfill_batch(c, BACKFILL_BATCH_SIZE)
 
 
 def _read_object_body(key):
     if not key:
         return None
+    client = note_store.s3()
     try:
-        response = note_store.s3().get_object(Bucket='wiki', Key=key)
-        body = response.get('Body')
-        if body is None:
-            return None
-        raw = body.read(MAX_REVISION_BYTES + 1)
-        if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_REVISION_BYTES:
-            return None
-        raw = bytes(raw)
-        raw.decode('utf-8')
-        if b'\x00' in raw:
-            return None
-        return raw
-    except Exception:
+        response = client.get_object(Bucket='wiki', Key=key)
+    except KeyError:
         return None
+    except ClientError as exc:
+        code = str(((exc.response or {}).get('Error') or {}).get('Code', ''))
+        status = (exc.response or {}).get('ResponseMetadata', {}).get('HTTPStatusCode')
+        if code in ('NoSuchKey', 'NotFound', '404') or status == 404:
+            return None
+        raise TransientStorageError('object read failed') from None
+    except (BotoCoreError, OSError, TimeoutError):
+        raise TransientStorageError('object read failed') from None
+    except Exception:
+        raise TransientStorageError('object read failed') from None
+    if not isinstance(response, dict):
+        raise TransientStorageError('object response invalid')
+    body = response.get('Body')
+    if body is None:
+        raise TransientStorageError('object body unavailable')
+    try:
+        raw = body.read(MAX_REVISION_BYTES + 1)
+    except Exception:
+        raise TransientStorageError('object read failed') from None
+    if not isinstance(raw, (bytes, bytearray)) or len(raw) > MAX_REVISION_BYTES:
+        return None
+    raw = bytes(raw)
+    try:
+        raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return None
+    if b'\x00' in raw:
+        return None
+    return raw
 
 
 def _status_tuple(row):
     if row is None:
         return None
     return (int(row['evaluated_rev']), row['parser_version'])
+
+
+def _backfill_batch(c, batch_size):
+    if type(batch_size) is not int or not 1 <= batch_size <= BACKFILL_MAX_BATCH_SIZE:
+        raise ValueError('Invalid heading anchor backfill batch size')
+    state = c.execute(
+        'SELECT last_workspace_id,last_note_id,completed '
+        'FROM note_heading_anchor_backfill WHERE id=1 FOR UPDATE'
+    ).fetchone()
+    if state is None:
+        c.execute(
+            'INSERT INTO note_heading_anchor_backfill(id) VALUES(1) '
+            'ON CONFLICT (id) DO NOTHING'
+        )
+        state = c.execute(
+            'SELECT last_workspace_id,last_note_id,completed '
+            'FROM note_heading_anchor_backfill WHERE id=1 FOR UPDATE'
+        ).fetchone()
+    if state is not None and state['completed']:
+        return {
+            'processed': 0,
+            'seeded': 0,
+            'completed': True,
+            'last_workspace_id': (
+                str(state['last_workspace_id'])
+                if state['last_workspace_id'] is not None else None
+            ),
+            'last_note_id': (
+                str(state['last_note_id'])
+                if state['last_note_id'] is not None else None
+            ),
+        }
+    if state is not None and state['last_workspace_id'] is not None:
+        rows = c.execute(
+            'SELECT workspace_id,id,rev FROM notes '
+            'WHERE (workspace_id,id) > (%s,%s) '
+            'ORDER BY workspace_id,id LIMIT %s',
+            (state['last_workspace_id'], state['last_note_id'], batch_size),
+        ).fetchall()
+    else:
+        rows = c.execute(
+            'SELECT workspace_id,id,rev FROM notes '
+            'ORDER BY workspace_id,id LIMIT %s',
+            (batch_size,),
+        ).fetchall()
+    seeded = 0
+    for row in rows:
+        inserted = c.execute(
+            'INSERT INTO note_heading_anchor_intents(workspace_id,note_id,rev) '
+            'SELECT n.workspace_id,n.id,n.rev FROM notes n '
+            'WHERE n.workspace_id=%s AND n.id=%s AND n.rev=%s '
+            'AND NOT EXISTS (SELECT 1 FROM note_heading_anchor_status s '
+            'WHERE s.workspace_id=n.workspace_id AND s.note_id=n.id '
+            'AND s.evaluated_rev=n.rev) '
+            'ON CONFLICT (workspace_id,note_id,rev) DO NOTHING',
+            (row['workspace_id'], row['id'], int(row['rev'])),
+        )
+        if inserted.rowcount and inserted.rowcount > 0:
+            seeded += inserted.rowcount
+    completed = len(rows) < batch_size
+    if rows:
+        last = rows[-1]
+        c.execute(
+            'UPDATE note_heading_anchor_backfill SET last_workspace_id=%s,'
+            'last_note_id=%s,completed=%s,updated_at=now() WHERE id=1',
+            (last['workspace_id'], last['id'], completed),
+        )
+        last_workspace = str(last['workspace_id'])
+        last_note = str(last['id'])
+    else:
+        c.execute(
+            'UPDATE note_heading_anchor_backfill '
+            'SET completed=true,updated_at=now() WHERE id=1'
+        )
+        last_workspace = (
+            str(state['last_workspace_id'])
+            if state is not None and state['last_workspace_id'] is not None
+            else None
+        )
+        last_note = (
+            str(state['last_note_id'])
+            if state is not None and state['last_note_id'] is not None
+            else None
+        )
+    return {
+        'processed': len(rows),
+        'seeded': seeded,
+        'completed': completed,
+        'last_workspace_id': last_workspace,
+        'last_note_id': last_note,
+    }
+
+
+def backfill_heading_anchor_intents(batch_size=None):
+    """Seed current revisions for pre-existing notes in one bounded batch."""
+    size = BACKFILL_BATCH_SIZE if batch_size is None else batch_size
+    if type(size) is not int or not 1 <= size <= BACKFILL_MAX_BATCH_SIZE:
+        raise ValueError('Invalid heading anchor backfill batch size')
+    with db() as c:
+        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+        return _backfill_batch(c, size)
 
 
 def _snapshot(wid, note_id, limit=DEFAULT_RECONCILE_LIMIT):
@@ -226,15 +356,14 @@ def _enqueue_current(wid, note_id, rev):
         )
 
 
-def _ancestor_plan(new_doc):
-    parents = {}
-    stack = []
-    for heading in new_doc.headings:
-        while stack and new_doc.headings[stack[-1]].level >= heading.level:
-            stack.pop()
-        parents[heading.index] = stack[-1] if stack else None
-        stack.append(heading.index)
-    return parents
+def _remove_stale_intent(wid, note_id, rev):
+    with db() as c:
+        c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+        c.execute(
+            'DELETE FROM note_heading_anchor_intents '
+            'WHERE workspace_id=%s AND note_id=%s AND rev=%s',
+            (wid, note_id, int(rev)),
+        )
 
 
 def _missing_history_decision(old_anchors, new_doc):
@@ -256,120 +385,117 @@ def _reconcile_once(wid, note_id):
     if snap is None:
         return 'stop'
     note = snap['note']
-    note_rev = int(note['rev'])
+    head_rev = int(note['rev'])
     status = snap['status']
-    if status is not None and _status_tuple(status) == (
-        int(status['evaluated_rev']), PARSER_VERSION
-    ) and int(status['evaluated_rev']) == note_rev and not snap['intents']:
+    intents = snap['intents']
+    if (
+        status is not None
+        and int(status['evaluated_rev']) == head_rev
+        and status['parser_version'] == PARSER_VERSION
+        and not intents
+    ):
         return 'ready'
-    if not snap['intents']:
+    if not intents:
         # Trigger coverage should make this rare; repair a missing current intent.
-        if status is not None and int(status['evaluated_rev']) == note_rev and status['parser_version'] != PARSER_VERSION:
-            return 'pending'
-        _enqueue_current(wid, note_id, note_rev)
-        return 'progress'
-
-    target_rev = int(snap['intents'][0])
-    if status is not None and int(status['evaluated_rev']) >= target_rev:
         if (
-            int(status['evaluated_rev']) == target_rev
+            status is not None
+            and int(status['evaluated_rev']) == head_rev
             and status['parser_version'] != PARSER_VERSION
         ):
             return 'pending'
-        with db() as c:
-            c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-            c.execute(
-                'DELETE FROM note_heading_anchor_intents '
-                'WHERE workspace_id=%s AND note_id=%s AND rev=%s',
-                (wid, note_id, target_rev),
-            )
+        _enqueue_current(wid, note_id, head_rev)
         return 'progress'
-    if target_rev > note_rev:
+
+    work_rev = int(intents[0])
+    if status is not None and int(status['evaluated_rev']) >= work_rev:
+        if (
+            int(status['evaluated_rev']) == work_rev
+            and status['parser_version'] != PARSER_VERSION
+        ):
+            return 'pending'
+        _remove_stale_intent(wid, note_id, work_rev)
+        return 'progress'
+    if work_rev > head_rev:
         return 'pending'
 
-    if target_rev == note_rev:
-        target_body = str(note['body']).encode('utf-8')
-        target_key = None
+    if work_rev == head_rev:
+        work_body = str(note['body']).encode('utf-8')
+        work_key = None
     else:
-        target_key = snap['keys'].get(target_rev)
-        if target_key is None:
-            # Stale work with missing history: skip it and retry against the head.
-            with db() as c:
-                c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-                c.execute(
-                    'DELETE FROM note_heading_anchor_intents '
-                    'WHERE workspace_id=%s AND note_id=%s AND rev=%s',
-                    (wid, note_id, target_rev),
-                )
+        work_key = snap['keys'].get(work_rev)
+        if work_key is None:
+            # Confirmed historical version row loss; skip stale work and let
+            # the gap or head establish an unresolved fresh baseline.
+            _remove_stale_intent(wid, note_id, work_rev)
             return 'progress'
-        target_body = _read_object_body(target_key)
-        if target_body is None:
+        try:
+            work_body = _read_object_body(work_key)
+        except Exception:
             return 'pending'
+        if work_body is None:
+            _remove_stale_intent(wid, note_id, work_rev)
+            return 'progress'
 
-    new_doc = domain.parse_headings(target_body)
+    work_doc = domain.parse_headings(work_body)
     old_anchors = list(snap['anchors'])
     prev_rev = int(status['evaluated_rev']) if status is not None else None
     prev_body = None
-    if prev_rev is not None:
-        if prev_rev == note_rev:
-            prev_body = str(note['body']).encode('utf-8')
-        else:
-            prev_key = snap['keys'].get(prev_rev)
-            if prev_key is not None:
+    if prev_rev is not None and prev_rev != head_rev:
+        prev_key = snap['keys'].get(prev_rev)
+        if prev_key is not None:
+            try:
                 prev_body = _read_object_body(prev_key)
+            except Exception:
+                return 'pending'
 
-    continuity_gap = False
-    old_doc = None
-    if old_anchors:
-        if prev_rev is None or prev_body is None:
-            continuity_gap = True
+    decision = None
+    if prev_rev is None:
+        if old_anchors:
+            decision = _missing_history_decision(old_anchors, work_doc)
+        else:
+            decision = domain.baseline_decision(work_doc, 'baseline')
+    elif work_rev != prev_rev + 1:
+        # Strict adjacency is required before carrying any predecessor IDs.
+        decision = _missing_history_decision(old_anchors, work_doc)
+    elif old_anchors:
+        if prev_body is None:
+            decision = _missing_history_decision(old_anchors, work_doc)
         else:
             old_doc = domain.parse_headings(prev_body)
-            for row in old_anchors:
-                if (
-                    row['record_rev'] is None
-                    or int(row['record_rev']) != prev_rev
-                    or row['parser_version'] != PARSER_VERSION
-                    or row['source_hash'] != old_doc.source_hash
-                    or row['heading_start'] is None
-                ):
-                    continuity_gap = True
-                    break
-    if continuity_gap or prev_rev is None:
-        decision = _missing_history_decision(old_anchors, new_doc)
-    elif prev_body is None:
-        decision = domain.baseline_decision(new_doc, 'fresh')
-    elif old_doc is None:
-        old_doc = domain.parse_headings(prev_body)
-        try:
-            previous = [
-                domain.PreviousAnchor(
-                    anchor_id=str(row['anchor_id']),
-                    heading_start=int(row['heading_start']),
-                    heading_end=int(row['heading_end']),
-                    section_end=int(row['section_end']),
-                    level=int(row['level']),
-                )
+            continuity_gap = any(
+                row['record_rev'] is None
+                or int(row['record_rev']) != prev_rev
+                or row['parser_version'] != PARSER_VERSION
+                or row['source_hash'] != old_doc.source_hash
+                or row['heading_start'] is None
                 for row in old_anchors
-            ]
-            decision = domain.reconcile_lineage(old_doc, previous, new_doc)
-        except domain.LineageGap:
-            decision = _missing_history_decision(old_anchors, new_doc)
+            )
+            if continuity_gap:
+                decision = _missing_history_decision(old_anchors, work_doc)
+            else:
+                previous = [
+                    domain.PreviousAnchor(
+                        anchor_id=str(row['anchor_id']),
+                        heading_start=int(row['heading_start']),
+                        heading_end=int(row['heading_end']),
+                        section_end=int(row['section_end']),
+                        level=int(row['level']),
+                    )
+                    for row in old_anchors
+                ]
+                try:
+                    decision = domain.reconcile_lineage(old_doc, previous, work_doc)
+                except domain.LineageGap:
+                    decision = _missing_history_decision(old_anchors, work_doc)
     else:
-        try:
-            previous = [
-                domain.PreviousAnchor(
-                    anchor_id=str(row['anchor_id']),
-                    heading_start=int(row['heading_start']),
-                    heading_end=int(row['heading_end']),
-                    section_end=int(row['section_end']),
-                    level=int(row['level']),
-                )
-                for row in old_anchors
-            ]
-            decision = domain.reconcile_lineage(old_doc, previous, new_doc)
-        except domain.LineageGap:
-            decision = _missing_history_decision(old_anchors, new_doc)
+        if prev_body is None:
+            decision = domain.baseline_decision(work_doc, 'baseline')
+        else:
+            old_doc = domain.parse_headings(prev_body)
+            try:
+                decision = domain.reconcile_lineage(old_doc, [], work_doc)
+            except domain.LineageGap:
+                decision = domain.baseline_decision(work_doc, 'baseline')
 
     live_ids = {str(row['anchor_id']) for row in old_anchors}
     matched_ids = {
@@ -380,7 +506,7 @@ def _reconcile_once(wid, note_id):
     if (
         matched_ids & retired_ids
         or (matched_ids | retired_ids) != live_ids
-        or len(decision.new_headings) != len(new_doc.headings)
+        or len(decision.new_headings) != len(work_doc.headings)
     ):
         raise RuntimeError('Heading lineage decision is inconsistent')
 
@@ -390,34 +516,33 @@ def _reconcile_once(wid, note_id):
             assigned[match.heading_index] = match.anchor_id
         else:
             assigned[match.heading_index] = str(uuid.uuid4())
-    parents = _ancestor_plan(new_doc)
+    parents = domain.ancestor_plan(work_doc)
     match_by_index = {match.heading_index: match for match in decision.new_headings}
     fresh_anchors = []
     revision_rows = []
-    for heading in new_doc.headings:
+    for heading in work_doc.headings:
         match = match_by_index[heading.index]
         anchor_id = assigned[heading.index]
         if match.anchor_id is None:
             fresh_anchors.append((
-                wid, note_id, anchor_id, target_rev, target_rev,
+                wid, note_id, anchor_id, work_rev, work_rev,
             ))
         parent_index = parents[heading.index]
         parent_anchor = assigned[parent_index] if parent_index is not None else None
         revision_rows.append((
-            wid, note_id, anchor_id, target_rev, new_doc.source_hash,
+            wid, note_id, anchor_id, work_rev, work_doc.source_hash,
             PARSER_VERSION, heading.start, heading.end, heading.section_end,
             heading.level, parent_anchor, heading.body_digest,
             match.match_reason,
         ))
 
     snapshot_status = _status_tuple(status)
-    snapshot_note_rev = note_rev
     with db() as c:
         c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
         intent = c.execute(
             'SELECT rev FROM note_heading_anchor_intents '
             'WHERE workspace_id=%s AND note_id=%s AND rev=%s FOR UPDATE',
-            (wid, note_id, target_rev),
+            (wid, note_id, work_rev),
         ).fetchone()
         if not intent:
             return 'retry'
@@ -434,14 +559,18 @@ def _reconcile_once(wid, note_id):
         ).fetchone()
         if _status_tuple(locked_status) != snapshot_status:
             return 'retry'
-        if locked_status is not None and int(locked_status['evaluated_rev']) == target_rev:
-            if locked_status['parser_version'] == PARSER_VERSION:
+        if locked_status is not None and int(locked_status['evaluated_rev']) >= work_rev:
+            if (
+                int(locked_status['evaluated_rev']) == work_rev
+                and locked_status['parser_version'] == PARSER_VERSION
+            ):
                 c.execute(
                     'DELETE FROM note_heading_anchor_intents '
                     'WHERE workspace_id=%s AND note_id=%s AND rev=%s',
-                    (wid, note_id, target_rev),
+                    (wid, note_id, work_rev),
                 )
-            return 'progress'
+                return 'progress'
+            return 'retry'
         locked_live = {
             str(row['anchor_id'])
             for row in c.execute(
@@ -452,26 +581,31 @@ def _reconcile_once(wid, note_id):
         }
         if locked_live != live_ids:
             return 'retry'
-        if int(locked_note['rev']) == snapshot_note_rev:
-            if _sha256(str(locked_note['body']).encode('utf-8')) != new_doc.source_hash:
+        locked_head_rev = int(locked_note['rev'])
+        if locked_head_rev < work_rev:
+            return 'retry'
+        if work_rev == locked_head_rev:
+            if (
+                sha256(str(locked_note['body']).encode('utf-8')).hexdigest()
+                != work_doc.source_hash
+            ):
                 return 'retry'
         else:
-            if target_rev == snapshot_note_rev:
+            if work_key is None:
                 return 'retry'
             version_row = c.execute(
                 'SELECT object_key FROM versions WHERE note_id=%s AND rev=%s',
-                (note_id, target_rev),
+                (note_id, work_rev),
             ).fetchone()
             if (
                 version_row is None
-                or target_key is None
-                or version_row['object_key'] != target_key
+                or version_row['object_key'] != work_key
             ):
                 return 'retry'
         existing_rows = c.execute(
             'SELECT 1 FROM note_heading_anchor_revisions '
             'WHERE workspace_id=%s AND note_id=%s AND rev=%s LIMIT 1',
-            (wid, note_id, target_rev),
+            (wid, note_id, work_rev),
         ).fetchone()
         if existing_rows:
             return 'retry'
@@ -481,7 +615,7 @@ def _reconcile_once(wid, note_id):
                 "retired_rev=%s WHERE workspace_id=%s AND note_id=%s AND anchor_id=%s "
                 "AND state='live'",
                 (
-                    retired.state, target_rev, target_rev,
+                    retired.state, work_rev, work_rev,
                     wid, note_id, retired.anchor_id,
                 ),
             )
@@ -494,7 +628,7 @@ def _reconcile_once(wid, note_id):
                 "UPDATE note_heading_anchors SET state='live',last_evaluated_rev=%s,"
                 "retired_rev=NULL WHERE workspace_id=%s AND note_id=%s AND anchor_id=%s "
                 "AND state='live'",
-                (target_rev, wid, note_id, match.anchor_id),
+                (work_rev, wid, note_id, match.anchor_id),
             )
             if changed.rowcount != 1:
                 raise RuntimeError('Heading anchor state diverged')
@@ -520,27 +654,27 @@ def _reconcile_once(wid, note_id):
             "VALUES(%s,%s,%s,%s,now()) ON CONFLICT (workspace_id,note_id) DO UPDATE "
             "SET evaluated_rev=EXCLUDED.evaluated_rev,parser_version=EXCLUDED.parser_version,"
             "updated_at=now()",
-            (wid, note_id, target_rev, PARSER_VERSION),
+            (wid, note_id, work_rev, PARSER_VERSION),
         )
         c.execute(
             'DELETE FROM note_heading_anchor_intents '
             'WHERE workspace_id=%s AND note_id=%s AND rev=%s',
-            (wid, note_id, target_rev),
+            (wid, note_id, work_rev),
         )
     return 'progress'
 
 
 def reconcile_pending(wid, note_id, limit=DEFAULT_RECONCILE_LIMIT):
     progress = 0
-    retries = 0
+    retries = 16
     while progress < limit:
         outcome = _reconcile_once(wid, note_id)
         if outcome == 'progress':
             progress += 1
             continue
         if outcome == 'retry':
-            retries += 1
-            if retries >= 4:
+            retries -= 1
+            if retries <= 0:
                 break
             continue
         break

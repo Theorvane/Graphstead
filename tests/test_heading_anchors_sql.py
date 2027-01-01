@@ -225,6 +225,7 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         c.execute('DROP TABLE IF EXISTS note_heading_anchors')
         c.execute('DROP TABLE IF EXISTS note_heading_anchor_intents')
         c.execute('DROP TABLE IF EXISTS note_heading_anchor_status')
+        c.execute('DROP TABLE IF EXISTS note_heading_anchor_backfill')
         c.execute('DELETE FROM schema_migrations WHERE version=46')
 
     # ---- migration ----------------------------------------------------
@@ -257,6 +258,10 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     'workspace_id', 'note_id', 'evaluated_rev', 'parser_version',
                     'updated_at',
                 },
+                'note_heading_anchor_backfill': {
+                    'id', 'last_workspace_id', 'last_note_id', 'completed',
+                    'updated_at',
+                },
             }
             for table, columns in expected_columns.items():
                 actual = {r['attname'] for r in c.execute(
@@ -274,9 +279,25 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 'note_heading_anchor_revisions_start_uidx',
                 'note_section_links_target_idx',
                 'note_section_links_source_idx',
-                'note_heading_anchor_intents_order',
             ):
                 self.assertIn(name, indexes)
+            self.assertNotIn('note_heading_anchor_intents_order', indexes)
+            pk_columns = [
+                r['attname'] for r in c.execute(
+                    """SELECT a.attname
+                         FROM pg_constraint c
+                         JOIN LATERAL unnest(c.conkey) WITH ORDINALITY k(attnum,ord)
+                           ON true
+                         JOIN pg_attribute a
+                           ON a.attrelid=c.conrelid AND a.attnum=k.attnum
+                        WHERE c.conrelid='note_heading_anchor_intents'::regclass
+                          AND c.contype='p'
+                        ORDER BY k.ord"""
+                )
+            ]
+            self.assertEqual(
+                pk_columns, ['workspace_id', 'note_id', 'rev'],
+            )
             indexdef = c.execute(
                 "SELECT pg_get_indexdef('note_section_links_target_idx'::regclass) AS d"
             ).fetchone()['d']
@@ -374,6 +395,128 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 'SELECT 1 FROM schema_migrations WHERE version=46'
             ).fetchone())
 
+    def test_migration_46_bounded_backfill_restartable_stale_and_disabled_trigger(self):
+        with self.db() as c:
+            self._drop_v46(c)
+        preexisting = []
+        with self.db() as c:
+            for index in range(5):
+                nid = str(uuid.uuid4())
+                c.execute(
+                    'INSERT INTO notes(id,workspace_id,title,body) '
+                    'VALUES(%s,%s,%s,%s)',
+                    (nid, DEFAULT, self.unique_title(f'Pre {index}'),
+                     f'# Pre {index}\nbody\n'),
+                )
+                preexisting.append(nid)
+            expected_order = [
+                str(row['id']) for row in c.execute(
+                    'SELECT id FROM notes ORDER BY workspace_id,id'
+                ).fetchall()
+            ]
+        self.assertGreaterEqual(len(expected_order), 5)
+        with patch.object(heading_anchor_store, 'BACKFILL_BATCH_SIZE', 2):
+            with self.db() as c:
+                migrate(c)
+        with self.db() as c:
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM schema_migrations WHERE version=46'
+            ).fetchone()['n'], 1)
+            state = c.execute(
+                'SELECT last_workspace_id,last_note_id,completed '
+                'FROM note_heading_anchor_backfill WHERE id=1'
+            ).fetchone()
+            self.assertFalse(state['completed'])
+            self.assertEqual(str(state['last_note_id']), expected_order[1])
+            seeded = {
+                str(r['note_id']) for r in c.execute(
+                    'SELECT note_id FROM note_heading_anchor_intents'
+                ).fetchall()
+            }
+            self.assertEqual(seeded, set(expected_order[:2]))
+            # Existing notes beyond the bounded first batch remain untouched.
+            self.assertTrue(set(expected_order[2:]).isdisjoint(seeded))
+        # A concurrent-style direct revision update is captured by the trigger;
+        # bounded backfill rechecks the current revision and never seeds stale revs.
+        stale_note = expected_order[2]
+        with patch.dict(os.environ, {'HEADING_ANCHORS_ENABLED': ''}):
+            with self.db() as c:
+                c.execute(
+                    'UPDATE notes SET rev=2,body=%s WHERE id=%s',
+                    ('# Updated\nbody\n', stale_note),
+                )
+        with self.db() as c:
+            self.assertEqual([
+                int(r['rev']) for r in c.execute(
+                    'SELECT rev FROM note_heading_anchor_intents WHERE note_id=%s '
+                    'ORDER BY rev', (stale_note,),
+                ).fetchall()
+            ], [2])
+        first = heading_anchor_store.backfill_heading_anchor_intents(batch_size=2)
+        self.assertEqual(first['processed'], 2)
+        self.assertEqual(first['seeded'], 1)
+        self.assertTrue(first['completed'] is False)
+        self.assertEqual(first['last_note_id'], expected_order[3])
+        with self.db() as c:
+            seeded_now = {
+                str(r['note_id']) for r in c.execute(
+                    'SELECT note_id FROM note_heading_anchor_intents'
+                ).fetchall()
+            }
+        self.assertTrue(set(expected_order[:4]) <= seeded_now)
+        self.assertNotIn(expected_order[4], seeded_now)
+        with self.db() as c:
+            self.assertEqual([
+                int(r['rev']) for r in c.execute(
+                    'SELECT rev FROM note_heading_anchor_intents WHERE note_id=%s '
+                    'ORDER BY rev', (stale_note,),
+                ).fetchall()
+            ], [2])
+        # Restartable subsequent bounded batches finish and then stay complete.
+        rest = []
+        for _ in range(4):
+            rest.append(heading_anchor_store.backfill_heading_anchor_intents(batch_size=2))
+            if rest[-1]['completed']:
+                break
+        self.assertTrue(rest[-1]['completed'])
+        with self.db() as c:
+            seeded_final = {
+                str(r['note_id']) for r in c.execute(
+                    'SELECT note_id FROM note_heading_anchor_intents'
+                ).fetchall()
+            }
+            for nid in expected_order:
+                note = c.execute(
+                    'SELECT rev FROM notes WHERE id=%s', (nid,)
+                ).fetchone()
+                self.assertTrue(c.execute(
+                    'SELECT 1 FROM note_heading_anchor_intents '
+                    'WHERE workspace_id=%s AND note_id=%s AND rev=%s',
+                    (DEFAULT, nid, int(note['rev'])),
+                ).fetchone())
+            self.assertTrue(set(preexisting) <= seeded_final)
+            count_before = len(seeded_final)
+        done = heading_anchor_store.backfill_heading_anchor_intents(batch_size=2)
+        self.assertEqual(done['processed'], 0)
+        self.assertEqual(done['seeded'], 0)
+        self.assertTrue(done['completed'])
+        with self.db() as c:
+            self.assertEqual(
+                len({
+                    str(r['note_id']) for r in c.execute(
+                        'SELECT note_id FROM note_heading_anchor_intents'
+                    ).fetchall()
+                }), count_before,
+            )
+        # Disabled API still captures new edits through the installed trigger.
+        with patch.dict(os.environ, {'HEADING_ANCHORS_ENABLED': ''}):
+            off_note = self.save_note('# Disabled Edit\nbody\n')
+        with self.db() as c:
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents '
+                'WHERE note_id=%s AND rev=1', (off_note,),
+            ).fetchone()['n'], 1)
+
     # ---- headings, gate, CSRF, offsets --------------------------------
     def test_headings_gate_csrf_korean_nfd_bom_crlf_duplicates_and_pending(self):
         body = (
@@ -428,6 +571,14 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         self.assertEqual(missing.status_code, 404)
         malformed = self.http(OWNER, 'GET', f'/api/notes/{nid}/headings/nope')
         self.assertEqual(malformed.status_code, 404)
+        # Closed leading frontmatter is skipped for ATX and Setext alike.
+        fm_prefix = (
+            '\ufeff---\r\ntitle: Example\r\n# Metadata\r\nFake Setext\r\n---\r\n'
+        )
+        fm_note = self.save_note(fm_prefix + '# Real\r\n')
+        fm_heads = self.get_headings(fm_note)['headings']
+        self.assertEqual([h['title'] for h in fm_heads], ['Real'])
+        self.assertEqual(fm_heads[0]['start'], len(fm_prefix.encode('utf-8')))
 
         # Default-off gate hides endpoints; intent capture stays durable.
         with patch.dict(os.environ, {'HEADING_ANCHORS_ENABLED': ''}):
@@ -495,9 +646,14 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         second = self.get_headings(nid)
         map_second = {h['title']: h['anchor_id'] for h in second['headings']}
         self.assertEqual(map_second['One'], ids['One'])
-        self.assertEqual(map_second['Three'], ids['Three'])
+        self.assertNotEqual(map_second['Three'], ids['Three'])
         self.assertEqual(map_second['Uno'], ids['Two'])
         self.assertEqual(second['rev'], 2)
+        moved_edited = self.http(
+            OWNER, 'GET', f'/api/notes/{nid}/headings/{ids["Three"]}',
+        )
+        self.assertEqual(moved_edited.status_code, 410)
+        self.assertEqual(moved_edited.json()['state'], 'ambiguous')
         # Renamed and reordered heading spans point at the new source bytes.
         uno = next(h for h in second['headings'] if h['title'] == 'Uno')
         body2 = '# Three\nbody three edited\n# One\nbody one\n# Uno\nbody two\n'
@@ -613,6 +769,296 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             self.http(OWNER, 'GET', f'/api/notes/{history}/headings/{changed_anchor}').status_code,
             410,
         )
+
+    def test_queued_backlog_and_racing_save_converge_to_ready(self):
+        # Initial backlog [1, 2] without any prior reconciliation read.
+        initial = self.save_note('# Initial\nold\n')
+        self.update_note(initial, '# Initial\nnew\n')
+        with self.db() as c:
+            self.assertEqual([
+                int(r['rev']) for r in c.execute(
+                    'SELECT rev FROM note_heading_anchor_intents WHERE note_id=%s '
+                    'ORDER BY rev', (initial,),
+                ).fetchall()
+            ], [1, 2])
+        response = self.http(OWNER, 'GET', f'/api/notes/{initial}/headings')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['rev'], 2)
+        anchor = response.json()['headings'][0]['anchor_id']
+        resolver = self.http(OWNER, 'GET', f'/api/notes/{initial}/headings/{anchor}')
+        self.assertEqual(resolver.status_code, 200, resolver.text)
+        self.assertEqual(
+            self.http(OWNER, 'GET', f'/api/notes/{initial}/section-backlinks').status_code,
+            200,
+        )
+        with self.db() as c:
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents WHERE note_id=%s',
+                (initial,),
+            ).fetchone()['n'], 0)
+            self.assertEqual(
+                int(c.execute(
+                    'SELECT evaluated_rev FROM note_heading_anchor_status WHERE note_id=%s',
+                    (initial,),
+                ).fetchone()['evaluated_rev']),
+                2,
+            )
+
+        # Post-rev-1 backlog [2, 3] preserves the published rev-1 anchor.
+        later = self.save_note('# Later\nv1\n')
+        first_anchor = self.get_headings(later)['headings'][0]['anchor_id']
+        self.update_note(later, '# Later\nv2\n')
+        self.update_note(later, '# Later\nv3\n')
+        with self.db() as c:
+            self.assertEqual([
+                int(r['rev']) for r in c.execute(
+                    'SELECT rev FROM note_heading_anchor_intents WHERE note_id=%s '
+                    'ORDER BY rev', (later,),
+                ).fetchall()
+            ], [2, 3])
+        response = self.http(OWNER, 'GET', f'/api/notes/{later}/headings')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['rev'], 3)
+        self.assertEqual(
+            response.json()['headings'][0]['anchor_id'], first_anchor,
+        )
+        self.assertEqual(self.http(
+            OWNER, 'GET', f'/api/notes/{later}/headings/{first_anchor}',
+        ).status_code, 200)
+        self.assertEqual(
+            self.http(OWNER, 'GET', f'/api/notes/{later}/section-backlinks').status_code,
+            200,
+        )
+
+        # A save racing publication converges by retrying and publishing adjacent
+        # revisions in ascending order across list, resolver and backlinks.
+        racing = self.save_note('# Racing\nr1\n')
+        race_anchor = self.anchor_for(racing, 'Racing')
+        self.update_note(racing, '# Racing\nr2\n')
+        real_reconcile = heading_anchor_store.domain.reconcile_lineage
+        fired = {'done': False}
+        racing_title = self.title(racing)
+
+        def racing_lineage(old_doc, old_anchors, new_doc):
+            result = real_reconcile(old_doc, old_anchors, new_doc)
+            if not fired['done']:
+                fired['done'] = True
+                with self.db() as c:
+                    current_rev = int(c.execute(
+                        'SELECT rev FROM notes WHERE id=%s', (racing,),
+                    ).fetchone()['rev'])
+                store.save(
+                    racing_title, '# Racing\nr3 racing\n', racing,
+                    current_rev, scope=self.scope,
+                )
+            return result
+
+        with patch.object(
+            heading_anchor_store.domain, 'reconcile_lineage',
+            side_effect=racing_lineage,
+        ):
+            raced = self.http(OWNER, 'GET', f'/api/notes/{racing}/headings')
+            for _ in range(3):
+                if raced.status_code != 409:
+                    break
+                raced = self.http(OWNER, 'GET', f'/api/notes/{racing}/headings')
+        self.assertTrue(fired['done'])
+        self.assertEqual(raced.status_code, 200, raced.text)
+        self.assertEqual(raced.json()['rev'], 3)
+        self.assertEqual(raced.json()['headings'][0]['anchor_id'], race_anchor)
+        resolver = self.http(
+            OWNER, 'GET', f'/api/notes/{racing}/headings/{race_anchor}',
+        )
+        for _ in range(3):
+            if resolver.status_code != 409:
+                break
+            resolver = self.http(
+                OWNER, 'GET', f'/api/notes/{racing}/headings/{race_anchor}',
+            )
+        self.assertEqual(resolver.status_code, 200, resolver.text)
+        backlinks = self.http(
+            OWNER, 'GET', f'/api/notes/{racing}/section-backlinks',
+        )
+        for _ in range(3):
+            if backlinks.status_code != 409:
+                break
+            backlinks = self.http(
+                OWNER, 'GET', f'/api/notes/{racing}/section-backlinks',
+            )
+        self.assertEqual(backlinks.status_code, 200, backlinks.text)
+
+    def test_history_gap_missing_version_or_intent_never_resurrects_ids(self):
+        # Missing rev 2 immutable version row.
+        gap = self.save_note('# Keep\nkeep\n# Gone\ngone\n')
+        old_heads = self.get_headings(gap)['headings']
+        old_gone = old_heads[1]['anchor_id']
+        self.update_note(gap, '# Keep\nkeep\n')
+        self.update_note(gap, '# Keep\nkeep\n# Gone\ngone\n')
+        with self.db() as c:
+            self.assertEqual([
+                int(r['rev']) for r in c.execute(
+                    'SELECT rev FROM note_heading_anchor_intents WHERE note_id=%s '
+                    'ORDER BY rev', (gap,),
+                ).fetchall()
+            ], [2, 3])
+            c.execute(
+                'DELETE FROM versions WHERE note_id=%s AND rev=2', (gap,),
+            )
+        response = self.http(OWNER, 'GET', f'/api/notes/{gap}/headings')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['rev'], 3)
+        self.assertEqual(
+            [h['title'] for h in response.json()['headings']], ['Keep', 'Gone'],
+        )
+        new_gone = response.json()['headings'][1]['anchor_id']
+        self.assertNotEqual(new_gone, old_gone)
+        retired = self.http(OWNER, 'GET', f'/api/notes/{gap}/headings/{old_gone}')
+        self.assertEqual(retired.status_code, 410)
+        self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        # Missing rev 2 intent with exact text restored at rev 3.
+        missing = self.save_note('# One\nbody\n')
+        old_one = self.get_headings(missing)['headings'][0]['anchor_id']
+        self.update_note(missing, '# One\nchanged\n')
+        with self.db() as c:
+            c.execute(
+                'DELETE FROM note_heading_anchor_intents '
+                'WHERE note_id=%s AND rev=2', (missing,),
+            )
+        self.update_note(missing, '# One\nbody\n')
+        response = self.http(OWNER, 'GET', f'/api/notes/{missing}/headings')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['rev'], 3)
+        self.assertNotEqual(
+            response.json()['headings'][0]['anchor_id'], old_one,
+        )
+        retired = self.http(
+            OWNER, 'GET', f'/api/notes/{missing}/headings/{old_one}',
+        )
+        self.assertEqual(retired.status_code, 410)
+        self.assertEqual(retired.json()['state'], 'ambiguous')
+
+    def test_moved_rewritten_heading_and_child_plus_child_only_transfers(self):
+        swapped = self.save_note('# A\nold\n# B\nstable\n')
+        swapped_heads = self.get_headings(swapped)['headings']
+        old_a = swapped_heads[0]['anchor_id']
+        old_b = swapped_heads[1]['anchor_id']
+        self.update_note(swapped, '# B\nstable\n# A\nunrelated\n')
+        after = self.get_headings(swapped)['headings']
+        by_title = {h['title']: h['anchor_id'] for h in after}
+        self.assertEqual(by_title['B'], old_b)
+        self.assertNotEqual(by_title['A'], old_a)
+        self.assertEqual(
+            self.http(OWNER, 'GET', f'/api/notes/{swapped}/headings/{old_a}').status_code,
+            410,
+        )
+
+        moved = self.save_note(
+            '# Parent\npbody\n## Child\nold child\n# Other\nqbody\n'
+        )
+        old_child = self.anchor_for(moved, 'Child')
+        self.update_note(
+            moved, '# Parent\npbody\n# Other\nqbody\n## Child\nnew child\n'
+        )
+        new_child = self.anchor_for(moved, 'Child')
+        self.assertNotEqual(new_child, old_child)
+        self.assertEqual(
+            self.http(OWNER, 'GET', f'/api/notes/{moved}/headings/{old_child}').status_code,
+            410,
+        )
+
+        # Child-only split shifts a whole child subtree to a new peer parent.
+        split = self.save_note(
+            '# P\npbody\n## X\nxbody\n## Y\nybody\n'
+        )
+        split_heads = {h['title']: h['anchor_id'] for h in self.get_headings(split)['headings']}
+        self.update_note(
+            split, '# P\npbody\n## X\nxbody\n# Q\nqbody\n## Y\nybody\n'
+        )
+        split_after = {h['title']: h['anchor_id'] for h in self.get_headings(split)['headings']}
+        self.assertNotEqual(split_after['P'], split_heads['P'])
+        self.assertNotEqual(split_after['Q'], split_heads['P'])
+        self.assertEqual(split_after['X'], split_heads['X'])
+        self.assertEqual(split_after['Y'], split_heads['Y'])
+        split_retired = self.http(
+            OWNER, 'GET', f'/api/notes/{split}/headings/{split_heads["P"]}',
+        )
+        self.assertEqual(split_retired.status_code, 410)
+        self.assertEqual(split_retired.json()['state'], 'ambiguous')
+
+        # Reverse child-only merge removes Q and moves Y back under P.
+        merge = self.save_note(
+            '# P\npbody\n## X\nxbody\n# Q\nqbody\n## Y\nybody\n'
+        )
+        merge_heads = {h['title']: h['anchor_id'] for h in self.get_headings(merge)['headings']}
+        self.update_note(merge, '# P\npbody\n## X\nxbody\n## Y\nybody\n')
+        merge_after = {h['title']: h['anchor_id'] for h in self.get_headings(merge)['headings']}
+        self.assertNotEqual(merge_after['P'], merge_heads['P'])
+        self.assertEqual(merge_after['X'], merge_heads['X'])
+        self.assertEqual(merge_after['Y'], merge_heads['Y'])
+        for retired_id in (merge_heads['P'], merge_heads['Q']):
+            retired = self.http(
+                OWNER, 'GET', f'/api/notes/{merge}/headings/{retired_id}',
+            )
+            self.assertEqual(retired.status_code, 410)
+            self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        # Shared boilerplate is not false split/merge evidence.
+        boilerplate = self.save_note(
+            '# A\ncommon\none\n# B\ncommon\ntwo\n'
+        )
+        boiler_heads = {h['title']: h['anchor_id'] for h in self.get_headings(boilerplate)['headings']}
+        self.update_note(boilerplate, '# A\ncommon\nedited\n# B\ncommon\ntwo\n')
+        boiler_after = {h['title']: h['anchor_id'] for h in self.get_headings(boilerplate)['headings']}
+        self.assertEqual(boiler_after, boiler_heads)
+
+    def test_transient_read_failure_pending_and_confirmed_missing_object_baseline(self):
+        transient = self.save_note('# A\nold\n')
+        old_a = self.anchor_for(transient, 'A')
+        self.update_note(transient, '# A\nnew\n')
+        with patch.object(
+            self.fake_s3, 'get_object', side_effect=TimeoutError('upstream timeout'),
+        ):
+            pending = self.http(OWNER, 'GET', f'/api/notes/{transient}/headings')
+        self.assertEqual(pending.status_code, 202, pending.text)
+        with self.db() as c:
+            self.assertEqual(int(c.execute(
+                'SELECT evaluated_rev FROM note_heading_anchor_status WHERE note_id=%s',
+                (transient,),
+            ).fetchone()['evaluated_rev']), 1)
+            self.assertEqual(c.execute(
+                'SELECT count(*) AS n FROM note_heading_anchor_intents '
+                'WHERE note_id=%s AND rev=2', (transient,),
+            ).fetchone()['n'], 1)
+            self.assertEqual(c.execute(
+                'SELECT state FROM note_heading_anchors WHERE note_id=%s AND anchor_id=%s',
+                (transient, old_a),
+            ).fetchone()['state'], 'live')
+        recovered = self.http(OWNER, 'GET', f'/api/notes/{transient}/headings')
+        self.assertEqual(recovered.status_code, 200, recovered.text)
+        self.assertEqual(recovered.json()['rev'], 2)
+        self.assertEqual(recovered.json()['headings'][0]['anchor_id'], old_a)
+        self.assertEqual(
+            self.http(OWNER, 'GET', f'/api/notes/{transient}/headings/{old_a}').status_code,
+            200,
+        )
+
+        missing = self.save_note('# M\nold\n')
+        old_m = self.anchor_for(missing, 'M')
+        self.update_note(missing, '# M\nnew\n')
+        with self.db() as c:
+            key = c.execute(
+                'SELECT object_key FROM versions WHERE note_id=%s AND rev=1',
+                (missing,),
+            ).fetchone()['object_key']
+        self.fake_s3.objects.pop(key, None)
+        response = self.http(OWNER, 'GET', f'/api/notes/{missing}/headings')
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()['rev'], 2)
+        self.assertNotEqual(response.json()['headings'][0]['anchor_id'], old_m)
+        retired = self.http(OWNER, 'GET', f'/api/notes/{missing}/headings/{old_m}')
+        self.assertEqual(retired.status_code, 410)
+        self.assertEqual(retired.json()['state'], 'ambiguous')
 
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):
