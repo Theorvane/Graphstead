@@ -3925,6 +3925,11 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                         'synthetic connection closed before commit ack',
                     )
                 original_commit(conn)
+                if failure_kind == 'closed_after_commit':
+                    conn.close()
+                    raise psycopg.OperationalError(
+                        'synthetic connection closed after commit ack boundary',
+                    )
                 if failure_kind == 'transaction_unknown':
                     raise pg_errors.TransactionResolutionUnknown(
                         'synthetic transaction resolution unknown',
@@ -3955,6 +3960,8 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
             ('create', 'transaction_unknown', 'Uncertain Classifier Create'),
             ('append', 'transaction_unknown', None),
             ('append', 'statement_unknown', None),
+            ('create', 'closed_after_commit', 'Uncertain Closed Commit Create'),
+            ('append', 'closed_after_commit', None),
         )
         for index, (mode, failure_kind, title) in enumerate(scenarios):
             with self.subTest(mode=mode, failure=failure_kind, index=index):
@@ -4029,6 +4036,25 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 self.assertEqual(
                     int(self.recording_row(rid)['revision']), 2,
                 )
+                ledger = self.ledger_rows(version_key)
+                self.assertEqual(len(ledger), 1)
+                self.assertEqual(ledger[0]['reason'], 'orphan')
+                self.assertTrue(
+                    meetings_api._future(ledger[0]['reconcile_until']),
+                )
+                # The write-ahead obligation exists, but the committed
+                # reference guard must protect the referenced version.
+                meetings_api.sweep_meetings()
+                self.assertIn(version_key, self.s3.objects)
+                self.assertIn(version_key, self.s3.versions)
+                self.assertIsNotNone(
+                    self.ledger_rows(version_key)[0]['deleted_at'],
+                )
+                with self.db() as c:
+                    self.assertIsNotNone(c.execute(
+                        'SELECT 1 FROM versions WHERE object_key=%s',
+                        (version_key,),
+                    ).fetchone())
 
     def test_adoption_immediate_trigger_and_closed_commit_contracts(self):
         self.enable_meetings()
@@ -4275,6 +4301,12 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                    VALUES(%s,%s,'orphan')''',
                 (prior_key, DEFAULT),
             )
+            c.execute(
+                '''UPDATE meeting_cleanup_ledger SET
+                     next_try=now(), reconcile_until=now()-interval '1 second'
+                   WHERE object_key=%s''',
+                (staged_key,),
+            )
         delete_calls = []
         restored_delete = self.s3.delete_object
 
@@ -4376,9 +4408,11 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
             [],
         )
 
-    def adoption_append_case(self, title='Adoption Target', body='Base body'):
+    def test_adoption_cleanup_provisional_delayed_put_after_timeout(self):
+        self.enable_meetings()
+        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
         target = self.insert_note(
-            restricted=True, title=title, body=body,
+            restricted=True, title='Delayed Put Target', body='Base body',
         )
         rid = self.ready_recording()
         request_body = {
@@ -4393,14 +4427,6 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
             'proposal_digest': preview.json()['proposal_digest'],
             'human_confirmed': True,
         }
-        return target, rid, request_body, preview, commit_body
-
-    def test_adoption_cleanup_provisional_delayed_put_after_timeout(self):
-        self.enable_meetings()
-        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
-        target, rid, _req, preview, commit_body = self.adoption_append_case(
-            title='Delayed Put Target',
-        )
         pending = []
         original_put = self.s3.put_object
 
@@ -4455,9 +4481,22 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
     def test_adoption_cleanup_acknowledged_delete_leaves_durable_retry(self):
         self.enable_meetings()
         self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
-        target, rid, _req, _preview, commit_body = self.adoption_append_case(
-            title='Ack Delete Target',
+        target = self.insert_note(
+            restricted=True, title='Ack Delete Target', body='Base body',
         )
+        rid = self.ready_recording()
+        request_body = {
+            'mode': 'append',
+            'target_note_id': target,
+            'expected_note_revision': 1,
+            'expected_recording_revision': 1,
+        }
+        preview = self.adopt_preview(rid, request_body)
+        self.assertEqual(preview.status_code, 200, preview.text)
+        commit_body = request_body | {
+            'proposal_digest': preview.json()['proposal_digest'],
+            'human_confirmed': True,
+        }
         original_delete = self.s3.delete_object
 
         def acknowledged_but_visible(**kwargs):
@@ -4487,6 +4526,19 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
         self.assertEqual(self.note_row(target)['body'], 'Base body')
         self.assertEqual(int(self.recording_row(rid)['revision']), 1)
 
+        # The write-ahead reconciliation window defers storage deletion.
+        grace = meetings_api.sweep_meetings()
+        self.assertEqual(grace['ledger_deleted'], 0)
+        self.assertIn(staged_key, self.s3.objects)
+        self.assertIsNone(self.ledger_rows(staged_key)[0]['deleted_at'])
+
+        with self.db() as c:
+            c.execute(
+                '''UPDATE meeting_cleanup_ledger SET
+                     next_try=now(), reconcile_until=now()-interval '1 second'
+                   WHERE object_key=%s''',
+                (staged_key,),
+            )
         with patch.object(self.s3, 'delete_object') as delete_spy:
             delete_spy.side_effect = original_delete
             result = meetings_api.sweep_meetings()
@@ -4519,6 +4571,26 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
 
         def fake_list(kind):
             def list_versions(**kwargs):
+                if kind == 'empty_dict':
+                    return {}
+                if kind == 'null_truncated':
+                    return {
+                        'IsTruncated': None,
+                        'Versions': [{'Key': key, 'VersionId': version_id}],
+                        'DeleteMarkers': [],
+                    }
+                if kind == 'string_truncated':
+                    return {
+                        'IsTruncated': 'false',
+                        'Versions': [{'Key': key, 'VersionId': version_id}],
+                        'DeleteMarkers': [],
+                    }
+                if kind == 'missing_entry_key':
+                    return {
+                        'IsTruncated': False,
+                        'Versions': [{'VersionId': version_id}],
+                        'DeleteMarkers': [],
+                    }
                 if kind == 'missing_marker':
                     return {
                         'IsTruncated': True,
@@ -4550,7 +4622,11 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 raise AssertionError('unknown listing kind')
             return list_versions
 
-        for kind in ('missing_marker', 'repeated_cursor', 'missing_version'):
+        for kind in (
+            'empty_dict', 'null_truncated', 'string_truncated',
+            'missing_entry_key', 'missing_marker', 'repeated_cursor',
+            'missing_version',
+        ):
             with self.subTest(kind=kind):
                 with self.db() as c:
                     c.execute(
@@ -4640,6 +4716,208 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 'SELECT 1 FROM versions WHERE object_key=%s', (key,),
             ).fetchone())
 
+    def test_adoption_write_ahead_ledger_failure_aborts_before_upload(self):
+        self.enable_meetings()
+        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
+        for mode in ('append', 'create'):
+            with self.subTest(mode=mode):
+                title = f'Ledger Failure Create {mode}'
+                if mode == 'append':
+                    target = self.insert_note(
+                        restricted=True,
+                        title='Ledger Failure Append Target',
+                        body='Base body',
+                    )
+                    request_body = {
+                        'mode': 'append',
+                        'target_note_id': target,
+                        'expected_note_revision': 1,
+                        'expected_recording_revision': 1,
+                    }
+                else:
+                    target = None
+                    request_body = {
+                        'mode': 'create',
+                        'title': title,
+                        'expected_recording_revision': 1,
+                    }
+                rid = self.ready_recording()
+                preview = self.adopt_preview(rid, request_body)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                commit_body = request_body | {
+                    'proposal_digest': preview.json()['proposal_digest'],
+                    'human_confirmed': True,
+                }
+                baseline_objects = set(self.s3.objects)
+                baseline_versions = {
+                    key: dict(history)
+                    for key, history in self.s3.versions.items()
+                }
+                baseline_puts = list(self.s3.puts)
+                original_db = meetings_api.db
+                calls = []
+
+                def fail_ledger_db(*args, **kwargs):
+                    calls.append(1)
+                    if len(calls) >= 2:
+                        raise ConnectionError(
+                            'synthetic write-ahead ledger persistence failure',
+                        )
+                    return original_db(*args, **kwargs)
+
+                with patch.object(
+                    meetings_api, 'db', side_effect=fail_ledger_db,
+                ):
+                    response = self.adopt_commit(rid, commit_body)
+                self.assertGreaterEqual(len(calls), 2)
+                self.assertEqual(response.status_code, 502, response.text)
+                self.assertEqual(
+                    response.json()['detail'], 'meeting_storage_failed',
+                )
+                self.assertEqual(
+                    response.headers.get('cache-control'), 'no-store',
+                )
+                self.assertEqual(self.s3.puts, baseline_puts)
+                self.assertEqual(set(self.s3.objects), baseline_objects)
+                self.assertEqual(
+                    {k: dict(h) for k, h in self.s3.versions.items()},
+                    baseline_versions,
+                )
+                self.assertEqual(self.ledger_rows(), [])
+                if mode == 'append':
+                    note = self.note_row(target)
+                    self.assertEqual(note['body'], 'Base body')
+                    self.assertEqual(int(note['rev']), 1)
+                else:
+                    with self.db() as c:
+                        self.assertEqual(
+                            c.execute(
+                                'SELECT count(*) AS n FROM notes WHERE title=%s',
+                                (title,),
+                            ).fetchone()['n'],
+                            0,
+                        )
+                self.assertEqual(
+                    int(self.recording_row(rid)['revision']), 1,
+                )
+
+    def test_adoption_write_ahead_delayed_retry_after_409_reconciles(self):
+        self.enable_meetings()
+        self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
+        for mode in ('append', 'create'):
+            with self.subTest(mode=mode):
+                title = f'Write Ahead Create {mode}'
+                if mode == 'append':
+                    target = self.insert_note(
+                        restricted=True,
+                        title='Write Ahead Append Target',
+                        body='Base body',
+                    )
+                    request_body = {
+                        'mode': 'append',
+                        'target_note_id': target,
+                        'expected_note_revision': 1,
+                        'expected_recording_revision': 1,
+                    }
+                else:
+                    target = None
+                    request_body = {
+                        'mode': 'create',
+                        'title': title,
+                        'expected_recording_revision': 1,
+                    }
+                rid = self.ready_recording()
+                preview = self.adopt_preview(rid, request_body)
+                self.assertEqual(preview.status_code, 200, preview.text)
+                commit_body = request_body | {
+                    'proposal_digest': preview.json()['proposal_digest'],
+                    'human_confirmed': True,
+                }
+                original_put = self.s3.put_object
+                delayed = []
+
+                def retrying_put(**kwargs):
+                    delayed.append(dict(kwargs))
+                    response = original_put(**kwargs)
+                    if isinstance(response, dict):
+                        response = dict(response)
+                        response['ResponseMetadata'] = {'RetryAttempts': 1}
+                    return response
+
+                original_upload = store.upload_note_object
+
+                def upload_then_change_recording(*args, **kwargs):
+                    result = original_upload(*args, **kwargs)
+                    with self.db() as c:
+                        c.execute(
+                            'UPDATE meeting_recordings SET revision=revision+1 WHERE id=%s',
+                            (rid,),
+                        )
+                    return result
+
+                with patch.object(
+                    self.s3, 'put_object', side_effect=retrying_put,
+                ), patch.object(
+                    store, 'upload_note_object',
+                    side_effect=upload_then_change_recording,
+                ):
+                    response = self.adopt_commit(rid, commit_body)
+                self.assertEqual(response.status_code, 409, response.text)
+                self.assertEqual(
+                    response.json()['detail'], 'meeting_revision_conflict',
+                )
+                self.assertEqual(len(delayed), 1)
+                staged_key = delayed[0]['Key']
+                self.assertNotIn(staged_key, self.s3.objects)
+                self.assertNotIn(staged_key, self.s3.versions)
+                ledger = self.ledger_rows(staged_key)
+                self.assertEqual(len(ledger), 1)
+                self.assertEqual(ledger[0]['reason'], 'orphan')
+                self.assertIsNone(ledger[0]['deleted_at'])
+                self.assertTrue(meetings_api._future(ledger[0]['reconcile_until']))
+                if mode == 'append':
+                    note = self.note_row(target)
+                    self.assertEqual(note['body'], 'Base body')
+                    self.assertEqual(int(note['rev']), 1)
+                else:
+                    with self.db() as c:
+                        self.assertEqual(
+                            c.execute(
+                                'SELECT count(*) AS n FROM notes WHERE title=%s',
+                                (title,),
+                            ).fetchone()['n'],
+                            0,
+                        )
+
+                # First timed-out attempt lands after cleanup cleared the
+                # visible SDK retry version.
+                original_put(**delayed[0])
+                self.assertIn(staged_key, self.s3.objects)
+                self.assertIn(staged_key, self.s3.versions)
+                grace = meetings_api.sweep_meetings()
+                self.assertEqual(grace['ledger_deleted'], 0)
+                self.assertIn(staged_key, self.s3.objects)
+                self.assertIsNone(self.ledger_rows(staged_key)[0]['deleted_at'])
+                with self.db() as c:
+                    c.execute(
+                        '''UPDATE meeting_cleanup_ledger SET
+                             next_try=now(), reconcile_until=now()-interval '1 second'
+                           WHERE object_key=%s''',
+                        (staged_key,),
+                    )
+                swept = meetings_api.sweep_meetings()
+                self.assertEqual(swept['ledger_deleted'], 1)
+                self.assertNotIn(staged_key, self.s3.objects)
+                self.assertNotIn(staged_key, self.s3.versions)
+                self.assertIsNotNone(
+                    self.ledger_rows(staged_key)[0]['deleted_at'],
+                )
+                self.assertFalse(any(
+                    preview.json()['markdown'].encode('utf-8') in body
+                    for history in self.s3.versions.values()
+                    for body in history.values() if body is not None
+                ))
+
     def test_adoption_db_context_entry_and_exit_failures(self):
         self.enable_meetings()
         self.patches.enter_context(patch.object(store, 's3', return_value=self.s3))
@@ -4648,9 +4926,24 @@ class MeetingsAPISQL(fixture._KnowledgeDatabaseFixture):
                 with self.subTest(failure=failure_kind, mode=mode):
                     title = f'Context Failure Create {mode}'
                     if mode == 'append':
-                        target, rid, _req, preview, commit_body = self.adoption_append_case(
+                        target = self.insert_note(
+                            restricted=True,
                             title=f'Context Failure Target {failure_kind}',
+                            body='Base body',
                         )
+                        rid = self.ready_recording()
+                        request_body = {
+                            'mode': 'append',
+                            'target_note_id': target,
+                            'expected_note_revision': 1,
+                            'expected_recording_revision': 1,
+                        }
+                        preview = self.adopt_preview(rid, request_body)
+                        self.assertEqual(preview.status_code, 200, preview.text)
+                        commit_body = request_body | {
+                            'proposal_digest': preview.json()['proposal_digest'],
+                            'human_confirmed': True,
+                        }
                     else:
                         target = None
                         rid = self.ready_recording()

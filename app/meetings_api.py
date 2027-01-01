@@ -1223,12 +1223,27 @@ def _preview_meeting_adoption(scope, mid, parsed):
     return _preview_payload(plan)
 
 
+class _CleanupPersistenceError(Exception):
+    pass
+
+
 class _VersionCapturingS3:
-    def __init__(self, inner):
+    def __init__(self, inner, workspace_id):
         self._inner = inner
+        self.workspace_id = workspace_id
         self.version_id = None
+        self._obligated_keys = set()
 
     def put_object(self, **kwargs):
+        key = kwargs.get('Key')
+        if not isinstance(key, str) or not key:
+            raise _CleanupPersistenceError()
+        if key not in self._obligated_keys:
+            if not _enqueue_note_cleanup(
+                self.workspace_id, key, provisional=True,
+            ):
+                raise _CleanupPersistenceError()
+            self._obligated_keys.add(key)
         response = self._inner.put_object(**kwargs)
         if isinstance(response, dict):
             version_id = response.get('VersionId')
@@ -1251,22 +1266,39 @@ def _exact_key_version_ids(client, key):
         page = list_versions(Bucket='wiki', Prefix=key, **markers)
         if not isinstance(page, dict):
             raise _IntegrityError()
+        truncated = page.get('IsTruncated')
+        if type(truncated) is not bool:
+            raise _IntegrityError()
         for group in ('Versions', 'DeleteMarkers'):
-            for entry in page.get(group, ()) or ():
+            entries = page.get(group)
+            if entries is None:
+                entries = ()
+            if not isinstance(entries, (list, tuple)):
+                raise _IntegrityError()
+            for entry in entries:
                 if not isinstance(entry, dict):
                     raise _IntegrityError()
-                if entry.get('Key') != key:
-                    continue
+                entry_key = entry.get('Key')
                 version_id = entry.get('VersionId')
-                if not version_id:
+                if (
+                    type(entry_key) is not str or not entry_key
+                    or type(version_id) is not str or not version_id
+                ):
                     raise _IntegrityError()
+                if entry_key != key:
+                    continue
                 ids.append(version_id)
-        if page.get('IsTruncated') is not True:
+        if truncated is False:
             return ids
         next_key = page.get('NextKeyMarker')
         next_version = page.get('NextVersionIdMarker')
+        if (
+            type(next_key) is not str or not next_key
+            or type(next_version) is not str or not next_version
+        ):
+            raise _IntegrityError()
         cursor = (next_key, next_version)
-        if not next_key or not next_version or cursor in seen:
+        if cursor in seen:
             raise _IntegrityError()
         seen.add(cursor)
         markers = {'KeyMarker': next_key, 'VersionIdMarker': next_version}
@@ -1471,7 +1503,7 @@ def _commit_meeting_adoption(scope, mid, parsed):
     )
     try:
         try:
-            staging_client = _VersionCapturingS3(store.s3_client())
+            staging_client = _VersionCapturingS3(store.s3_client(), wid)
             _client, uploaded_key = store.upload_note_object(
                 plan['new_note_id'] or plan['target_note_id'],
                 plan['planned_note_revision'],
@@ -1483,7 +1515,6 @@ def _commit_meeting_adoption(scope, mid, parsed):
         except Exception:
             if ledger:
                 uploaded_key = ledger[-1][1]
-                _enqueue_note_cleanup(wid, uploaded_key, provisional=True)
             _fail(502, 'meeting_storage_failed')
         try:
             c = db()
@@ -4008,6 +4039,12 @@ def delete_meeting_objects(limit=100):
                     raise RuntimeError('storage_unavailable')
                 key = item['object_key']
                 if key.startswith('notes/'):
+                    # Write-ahead obligations get a reconcile window for active
+                    # writes and late SDK retries; never delete during it unless
+                    # a committed-reference guard already closed the obligation.
+                    if item['recheck']:
+                        outcomes.append((item, 'deferred'))
+                        continue
                     # The exact staged key is one-shot (uuid-suffixed) and must
                     # never be deleted while any committed note version references
                     # it. Re-check references after storage enumeration, just
@@ -4051,6 +4088,16 @@ def delete_meeting_objects(limit=100):
                         '''UPDATE meeting_cleanup_ledger SET
                              deleted_at=clock_timestamp()
                            WHERE id=%s AND cleanup_token=%s AND deleted_at IS NULL''',
+                        (item['id'], item['token']),
+                    )
+                    continue
+                if success == 'deferred':
+                    c.execute(
+                        '''UPDATE meeting_cleanup_ledger SET
+                             next_try=reconcile_until
+                           WHERE id=%s AND cleanup_token=%s
+                             AND deleted_at IS NULL
+                             AND reconcile_until IS NOT NULL''',
                         (item['id'], item['token']),
                     )
                     continue
