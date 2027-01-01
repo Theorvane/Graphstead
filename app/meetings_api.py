@@ -30,8 +30,11 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from fastapi import Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
+from . import store
 from .access import AccessScope, version
+from .adoption_audience import live_audience
 from .domain.access import Principal
+from .domain.titles import title_ok
 from .infra.storage import db, s3
 from .llm.local_custody import (
     EncryptedSecret,
@@ -83,6 +86,9 @@ _SETTINGS_FIELDS = (
     'enabled,provider,language,config_version,api_key_ciphertext,'
     'api_key_version,api_key_key_id,api_key_present,updated_at'
 )
+ADOPTION_SCHEMA = 'meeting-adoption-v1'
+ADOPTION_AUDIENCE_SCHEMA = 'meeting-adoption-audience-v1'
+MAX_NOTE_BYTES = 262144
 
 
 class _IntegrityError(Exception):
@@ -638,6 +644,609 @@ def _enqueue_parts_and_mark(c, row, reason):
     )
 
 
+def _canonical_sha256(value):
+    encoded = json.dumps(
+        value, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+    ).encode('utf-8')
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _sorted_json_values(items):
+    return sorted(
+        items,
+        key=lambda item: json.dumps(
+            item, sort_keys=True, separators=(',', ':'), ensure_ascii=False,
+        ),
+    )
+
+
+def _escape_markdown_text(value):
+    out = []
+    for ch in value:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7f or ch in '\u2028\u2029':
+            out.append(' ')
+        elif ch == '&':
+            out.append('&amp;')
+        elif ch == '<':
+            out.append('&lt;')
+        elif ch == '>':
+            out.append('&gt;')
+        elif ch == '"':
+            out.append('&quot;')
+        elif ch == "'":
+            out.append('&#39;')
+        elif ch in '\\`*_{}[]()#+-!|~$^=%:/':
+            out.append('\\' + ch)
+        else:
+            out.append(ch)
+    return ''.join(out)
+
+
+def _default_speaker_label(speaker_id):
+    if speaker_id.isdigit():
+        return 'Speaker ' + str(int(speaker_id) + 1)
+    return 'Speaker ' + speaker_id
+
+
+def _format_clock(start_ms):
+    total = max(0, int(start_ms) // 1000)
+    hours = total // 3600
+    minutes = (total // 60) % 60
+    seconds = total % 60
+    return f'{hours:02d}:{minutes:02d}:{seconds:02d}'
+
+
+def _render_transcript(segments, labels, line_ending):
+    if type(segments) is not list or type(labels) is not dict:
+        _fail(409, 'meeting_transcript_invalid')
+    if not segments:
+        _fail(409, 'meeting_transcript_empty')
+    if len(segments) > MAX_TURNS:
+        _fail(409, 'meeting_transcript_invalid')
+    lines = []
+    for segment in segments:
+        if type(segment) is not dict:
+            _fail(409, 'meeting_transcript_invalid')
+        speaker_id = segment.get('speaker_id')
+        start_ms = segment.get('start_ms')
+        end_ms = segment.get('end_ms')
+        text = segment.get('text')
+        if (
+            type(speaker_id) is not str
+            or not 1 <= len(speaker_id) <= 64
+            or type(start_ms) is not int
+            or isinstance(start_ms, bool)
+            or type(end_ms) is not int
+            or isinstance(end_ms, bool)
+            or start_ms < 0
+            or end_ms < start_ms
+            or type(text) is not str
+            or not text.strip()
+        ):
+            _fail(409, 'meeting_transcript_invalid')
+        label = labels.get(speaker_id)
+        if type(label) is not str or not label.strip():
+            label = _default_speaker_label(speaker_id)
+        lines.append(
+            f'[{_format_clock(start_ms)}] '
+            f'**{_escape_markdown_text(label.strip())}** '
+            f'{_escape_markdown_text(text.strip())}'
+        )
+    return line_ending.join(lines)
+
+
+def _append_transcript_body(body, markdown, line_ending):
+    if not body:
+        return markdown
+    if body.endswith(line_ending * 2):
+        separator = ''
+    elif body.endswith(line_ending):
+        separator = line_ending
+    else:
+        separator = line_ending * 2
+    return body + separator + markdown
+
+
+def _validate_adoption_request(body, *, commit):
+    if type(body) is not dict:
+        _fail(400, 'meeting_request_invalid')
+    allowed = {
+        'mode', 'target_note_id', 'expected_note_revision',
+        'expected_recording_revision', 'title',
+    }
+    if commit:
+        allowed |= {'proposal_digest', 'human_confirmed'}
+    if set(body) - allowed:
+        _fail(400, 'meeting_request_invalid')
+    mode = body.get('mode')
+    if type(mode) is not str or mode not in ('append', 'create'):
+        _fail(400, 'meeting_request_invalid')
+    expected_recording_revision = body.get('expected_recording_revision')
+    if (
+        type(expected_recording_revision) is not int
+        or isinstance(expected_recording_revision, bool)
+        or expected_recording_revision < 1
+    ):
+        _fail(400, 'meeting_request_invalid')
+    if mode == 'append':
+        raw_target = body.get('target_note_id')
+        if type(raw_target) is not str:
+            _fail(400, 'meeting_request_invalid')
+        try:
+            target_note_id = str(uuid.UUID(raw_target))
+        except (ValueError, TypeError, AttributeError):
+            _fail(400, 'meeting_request_invalid')
+        expected_note_revision = body.get('expected_note_revision')
+        if (
+            type(expected_note_revision) is not int
+            or isinstance(expected_note_revision, bool)
+            or expected_note_revision < 1
+        ):
+            _fail(400, 'meeting_request_invalid')
+        if body.get('title') is not None:
+            _fail(400, 'meeting_request_invalid')
+        title = None
+    else:
+        if body.get('target_note_id') is not None:
+            _fail(400, 'meeting_request_invalid')
+        if body.get('expected_note_revision') is not None:
+            _fail(400, 'meeting_request_invalid')
+        raw_title = body.get('title')
+        if type(raw_title) is not str:
+            _fail(400, 'meeting_request_invalid')
+        try:
+            title = title_ok(raw_title)
+        except (ValueError, TypeError):
+            _fail(400, 'meeting_request_invalid')
+        target_note_id = None
+        expected_note_revision = None
+    parsed = {
+        'mode': mode,
+        'target_note_id': target_note_id,
+        'expected_note_revision': expected_note_revision,
+        'expected_recording_revision': expected_recording_revision,
+        'title': title,
+    }
+    if commit:
+        human_confirmed = body.get('human_confirmed')
+        if 'human_confirmed' not in body or human_confirmed is False:
+            _fail(403, 'adoption_confirmation_required')
+        if type(human_confirmed) is not bool or not human_confirmed:
+            _fail(400, 'meeting_request_invalid')
+        proposal_digest = body.get('proposal_digest')
+        if type(proposal_digest) is not str or not _HEX64_RE.fullmatch(proposal_digest):
+            _fail(400, 'meeting_request_invalid')
+        parsed['proposal_digest'] = proposal_digest
+    return parsed
+
+
+def _workspace_live_owners(c, wid):
+    return {
+        str(row['user_id'])
+        for row in c.execute(
+            '''SELECT m.user_id FROM workspace_members m
+               JOIN app_users u ON u.id=m.user_id
+               WHERE m.workspace_id=%s AND m.role='owner' AND NOT u.disabled''',
+            (wid,),
+        ).fetchall()
+    }
+
+
+def _audience_snapshot(
+    workspace_id, mode, target_note_id, restricted, readers, writers,
+    grants, shares, channels, collaborative,
+):
+    public_read = any(
+        channel.get('kind') == 'share_link'
+        and channel.get('access_mode') == 'public_read'
+        for channel in channels
+    )
+    has_share_links = any(
+        channel.get('kind') == 'share_link' for channel in channels
+    )
+    has_direct_shares = bool(shares)
+    has_grants = bool(grants)
+    snapshot = {
+        'schema_version': ADOPTION_AUDIENCE_SCHEMA,
+        'workspace_id': workspace_id,
+        'mode': mode,
+        'target_note_id': target_note_id,
+        'restricted': bool(restricted),
+        'readers': sorted(readers),
+        'writers': sorted(writers),
+        'grants': [list(item) for item in grants],
+        'shares': [list(item) for item in shares],
+        'channels': channels,
+        'public_read': public_read,
+        'has_share_links': has_share_links,
+        'has_direct_shares': has_direct_shares,
+        'has_grants': has_grants,
+        'collaborative': bool(collaborative),
+    }
+    return {
+        'snapshot': snapshot,
+        'digest': _canonical_sha256(snapshot),
+        'target_readers': len(readers),
+        'public_read': public_read,
+        'restricted': bool(restricted),
+        'has_share_links': has_share_links,
+        'has_direct_shares': has_direct_shares,
+        'has_grants': has_grants,
+        'collaborative': bool(collaborative),
+    }
+
+
+def _target_audience(c, scope, target_note_id, note_row):
+    wid = scope.principal.workspace_id
+    actor = scope.principal.user_id
+    info = live_audience(c, wid, [target_note_id]).get(target_note_id) or {}
+    readers = set(info.get('readers') or set())
+    writers = set(info.get('writers') or set())
+    channels = _sorted_json_values([
+        dict(channel) for channel in (info.get('channels') or {}).values()
+    ])
+    grants = sorted(
+        (str(row['subject_kind']), str(row['subject_id']))
+        for row in c.execute(
+            '''SELECT subject_kind,subject_id FROM note_grants
+               WHERE note_id=%s ORDER BY subject_kind,subject_id''',
+            (target_note_id,),
+        ).fetchall()
+    )
+    shares = sorted(
+        (str(row['user_id']), str(row['role']))
+        for row in c.execute(
+            '''SELECT user_id,role FROM note_shares
+               WHERE note_id=%s ORDER BY user_id,role''',
+            (target_note_id,),
+        ).fetchall()
+    )
+    collaborative = bool(c.execute(
+        'SELECT 1 FROM collaboration_documents WHERE note_id=%s',
+        (target_note_id,),
+    ).fetchone())
+    audience = _audience_snapshot(
+        wid, 'append', target_note_id, note_row['restricted'],
+        readers, writers, grants, shares, channels, collaborative,
+    )
+    owners = _workspace_live_owners(c, wid)
+    allowed_grants = {('user', actor)}
+    audience['broad'] = bool(
+        not note_row['restricted']
+        or audience['public_read']
+        or audience['has_share_links']
+        or audience['has_direct_shares']
+        or any(grant not in allowed_grants for grant in grants)
+        or bool(readers - (owners | {actor}))
+    )
+    return audience
+
+
+def _planned_audience(c, scope):
+    wid = scope.principal.workspace_id
+    actor = scope.principal.user_id
+    owners = _workspace_live_owners(c, wid)
+    readers = owners | {actor}
+    grants = [('user', actor)]
+    audience = _audience_snapshot(
+        wid, 'create', None, True, readers, readers,
+        grants, [], [], False,
+    )
+    audience['broad'] = False
+    return audience
+
+
+def _adoption_recording(c, scope, mid, lock_recording):
+    try:
+        scope.authenticate(c)
+    except HTTPException:
+        _fail(403, 'adoption_access_denied')
+    try:
+        scope.can_create(c)
+    except HTTPException:
+        _fail(403, 'adoption_access_denied')
+    try:
+        rid = str(uuid.UUID(str(mid)))
+    except (ValueError, TypeError, AttributeError):
+        _fail(404, 'Meeting not found or outside permitted scope')
+    row = c.execute(
+        '''SELECT * FROM meeting_recordings
+           WHERE workspace_id=%s AND id=%s'''
+        + (' FOR UPDATE' if lock_recording else ''),
+        (scope.principal.workspace_id, rid),
+    ).fetchone()
+    if not row or str(row['creator_id']) != scope.principal.user_id:
+        _fail(404, 'Meeting not found or outside permitted scope')
+    parent_id = str(row['note_id'])
+    try:
+        scope.require(parent_id, 'write', c)
+    except HTTPException:
+        _fail(403, 'adoption_access_denied')
+    parent = c.execute(
+        'SELECT workspace_id,deleted FROM notes WHERE id=%s',
+        (parent_id,),
+    ).fetchone()
+    if (
+        not parent
+        or parent['deleted']
+        or str(parent['workspace_id']) != scope.principal.workspace_id
+    ):
+        _fail(403, 'adoption_access_denied')
+    if c.execute(
+        'SELECT 1 FROM collaboration_documents WHERE note_id=%s',
+        (parent_id,),
+    ).fetchone():
+        _fail(409, 'collaboration_required')
+    return row
+
+
+def _adoption_target(c, scope, target_note_id):
+    try:
+        scope.require(target_note_id, 'write', c)
+    except HTTPException:
+        _fail(403, 'adoption_access_denied')
+    row = c.execute(
+        '''SELECT id,title,body,rev,restricted,deleted,workspace_id
+           FROM notes WHERE id=%s''',
+        (target_note_id,),
+    ).fetchone()
+    if (
+        not row
+        or row['deleted']
+        or str(row['workspace_id']) != scope.principal.workspace_id
+    ):
+        _fail(403, 'adoption_access_denied')
+    return row
+
+
+def _plan_adoption(
+    c, scope, mid, parsed, *, lock_recording=False, new_note_id=None,
+):
+    wid = scope.principal.workspace_id
+    actor = scope.principal.user_id
+    recording = _adoption_recording(c, scope, mid, lock_recording)
+    mode = parsed['mode']
+    target_row = None
+    if mode == 'append':
+        target_row = _adoption_target(c, scope, parsed['target_note_id'])
+        if c.execute(
+            'SELECT 1 FROM collaboration_documents WHERE note_id=%s',
+            (parsed['target_note_id'],),
+        ).fetchone():
+            _fail(409, 'collaborative_target')
+    _require_enabled_settings(c, wid)
+    if recording['state'] != 'ready':
+        _fail(409, 'meeting_not_ready')
+    if not _future(recording['draft_expires_at']):
+        _fail(409, 'meeting_draft_expired')
+    if int(recording['revision']) != parsed['expected_recording_revision']:
+        _fail(409, 'meeting_revision_conflict')
+    if mode == 'append':
+        if int(target_row['rev']) != parsed['expected_note_revision']:
+            _fail(409, 'meeting_revision_conflict')
+        audience = _target_audience(
+            c, scope, parsed['target_note_id'], target_row,
+        )
+        if audience['collaborative']:
+            _fail(409, 'collaborative_target')
+        if audience['broad']:
+            _fail(409, 'audience_too_broad')
+        target_body = target_row['body'] or ''
+        line_ending = '\r\n' if '\r\n' in target_body else '\n'
+        markdown = _render_transcript(
+            recording['segments'], recording['speaker_labels'], line_ending,
+        )
+        body = _append_transcript_body(target_body, markdown, line_ending)
+        title = target_row['title']
+        target_note_id = parsed['target_note_id']
+        expected_note_revision = parsed['expected_note_revision']
+        planned_note_revision = expected_note_revision + 1
+    else:
+        audience = _planned_audience(c, scope)
+        if new_note_id is None:
+            new_note_id = str(uuid.uuid4())
+        markdown = _render_transcript(
+            recording['segments'], recording['speaker_labels'], '\n',
+        )
+        body = markdown
+        title = parsed['title']
+        target_note_id = None
+        expected_note_revision = None
+        planned_note_revision = 1
+    if len(body.encode('utf-8')) > MAX_NOTE_BYTES:
+        _fail(413, 'meeting_too_large')
+    rendered_sha256 = hashlib.sha256(markdown.encode('utf-8')).hexdigest()
+    proposal_digest = _canonical_sha256({
+        'schema': ADOPTION_SCHEMA,
+        'workspace_id': wid,
+        'actor_user_id': actor,
+        'recording_id': str(recording['id']),
+        'recording_revision': int(recording['revision']),
+        'mode': mode,
+        'target_note_id': target_note_id,
+        'expected_note_revision': expected_note_revision,
+        'title': title,
+        'rendered_sha256': rendered_sha256,
+        'audience_digest': audience['digest'],
+    })
+    if (
+        'proposal_digest' in parsed
+        and proposal_digest != parsed['proposal_digest']
+    ):
+        _fail(409, 'adoption_precondition_stale')
+    return {
+        'mode': mode,
+        'workspace_id': wid,
+        'recording_id': str(recording['id']),
+        'recording_revision': int(recording['revision']),
+        'target_note_id': target_note_id,
+        'expected_note_revision': expected_note_revision,
+        'title': title,
+        'markdown': markdown,
+        'rendered_sha256': rendered_sha256,
+        'audience_digest': audience['digest'],
+        'proposal_digest': proposal_digest,
+        'target_readers': audience['target_readers'],
+        'public_read': audience['public_read'],
+        'restricted': audience['restricted'],
+        'has_share_links': audience['has_share_links'],
+        'has_direct_shares': audience['has_direct_shares'],
+        'has_grants': audience['has_grants'],
+        'collaborative': audience['collaborative'],
+        'body': body,
+        'planned_note_revision': planned_note_revision,
+        'new_note_id': new_note_id if mode == 'create' else None,
+    }
+
+
+def _preview_payload(plan):
+    return {
+        'mode': plan['mode'],
+        'workspace_id': plan['workspace_id'],
+        'recording_id': plan['recording_id'],
+        'recording_revision': plan['recording_revision'],
+        'target_note_id': plan['target_note_id'],
+        'expected_note_revision': plan['expected_note_revision'],
+        'title': plan['title'],
+        'markdown': plan['markdown'],
+        'rendered_sha256': plan['rendered_sha256'],
+        'audience_digest': plan['audience_digest'],
+        'proposal_digest': plan['proposal_digest'],
+        'target_readers': plan['target_readers'],
+        'public_read': plan['public_read'],
+        'restricted': plan['restricted'],
+        'has_share_links': plan['has_share_links'],
+        'has_direct_shares': plan['has_direct_shares'],
+        'has_grants': plan['has_grants'],
+        'collaborative': plan['collaborative'],
+    }
+
+
+def _preview_meeting_adoption(scope, mid, parsed):
+    with db() as c:
+        _lock_shared(c)
+        plan = _plan_adoption(c, scope, mid, parsed)
+    return _preview_payload(plan)
+
+
+def _commit_meeting_adoption(scope, mid, parsed):
+    wid = scope.principal.workspace_id
+    with db() as c:
+        _lock_shared(c)
+        plan = _plan_adoption(c, scope, mid, parsed)
+    ledger = []
+    commit_attempted = False
+    uploaded_key = None
+    try:
+        try:
+            _client, uploaded_key = store.upload_note_object(
+                plan['new_note_id'] or plan['target_note_id'],
+                plan['planned_note_revision'],
+                plan['body'],
+                ledger=ledger,
+            )
+        except Exception:
+            _fail(502, 'meeting_storage_failed')
+        with db() as c:
+            c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
+            live = _plan_adoption(
+                c, scope, mid, parsed, lock_recording=True,
+                new_note_id=plan['new_note_id'],
+            )
+            if (
+                live['proposal_digest'] != plan['proposal_digest']
+                or live['proposal_digest'] != parsed['proposal_digest']
+                or live['body'] != plan['body']
+                or live['markdown'] != plan['markdown']
+                or live['title'] != plan['title']
+                or live['target_note_id'] != plan['target_note_id']
+                or live['expected_note_revision'] != plan['expected_note_revision']
+                or live['new_note_id'] != plan['new_note_id']
+                or live['planned_note_revision'] != plan['planned_note_revision']
+                or live['rendered_sha256'] != plan['rendered_sha256']
+                or live['recording_revision'] != plan['recording_revision']
+            ):
+                _fail(409, 'adoption_precondition_stale')
+            if live['mode'] == 'create':
+                note_id = live['new_note_id']
+                try:
+                    store.commit_uploaded_note(
+                        live['title'], live['body'], uploaded_key,
+                        connection=c, scope=scope, new_note_id=note_id,
+                        acquire_lock=False, verify_scope=False, stamp_scope=False,
+                        has_external_connection=False,
+                    )
+                    c.execute(
+                        '''UPDATE notes SET restricted=true
+                           WHERE id=%s AND workspace_id=%s AND NOT deleted''',
+                        (note_id, wid),
+                    )
+                    # Restricted notes are invisible even to an editor creator
+                    # without a grant; grant only the acting creator, no others.
+                    c.execute(
+                        '''INSERT INTO note_grants(note_id,subject_kind,subject_id)
+                           VALUES(%s,'user',%s)''',
+                        (note_id, scope.principal.user_id),
+                    )
+                except RuntimeError:
+                    _fail(409, 'adoption_precondition_stale')
+                except LookupError:
+                    _fail(403, 'adoption_access_denied')
+                except ValueError:
+                    _fail(413, 'meeting_too_large')
+                new_revision = 1
+            else:
+                note_id = live['target_note_id']
+                try:
+                    store.commit_uploaded_note(
+                        live['title'], live['body'], uploaded_key,
+                        connection=c, note_id=note_id,
+                        expected=parsed['expected_note_revision'],
+                        scope=scope, acquire_lock=False, verify_scope=False,
+                        stamp_scope=False, has_external_connection=False,
+                    )
+                except RuntimeError as exc:
+                    if str(exc) == 'collaboration_required':
+                        _fail(409, 'collaborative_target')
+                    _fail(409, 'meeting_revision_conflict')
+                except LookupError:
+                    _fail(403, 'adoption_access_denied')
+                except ValueError:
+                    _fail(413, 'meeting_too_large')
+                new_revision = parsed['expected_note_revision'] + 1
+            # Consume the reviewed recording revision so identical or
+            # concurrent replays cannot create or append twice without a fresh
+            # preview; no migration receipt table is introduced here.
+            updated = c.execute(
+                '''UPDATE meeting_recordings SET revision=revision+1
+                   WHERE workspace_id=%s AND id=%s AND revision=%s
+                   RETURNING revision''',
+                (wid, live['recording_id'], live['recording_revision']),
+            ).fetchone()
+            if not updated:
+                _fail(409, 'meeting_revision_conflict')
+            scope.stamp(c)
+            commit_attempted = True
+            new_recording_revision = int(updated['revision'])
+    except BaseException:
+        if not commit_attempted:
+            store.cleanup_note_objects(ledger)
+        raise
+    return {
+        'ok': True,
+        'mode': plan['mode'],
+        'workspace_id': wid,
+        'recording_id': live['recording_id'],
+        'recording_revision': new_recording_revision,
+        'note_id': note_id,
+        'revision': new_revision,
+        'title': plan['title'],
+        'rendered_sha256': plan['rendered_sha256'],
+        'proposal_digest': plan['proposal_digest'],
+    }
+
+
 # ---------------------------------------------------------------------------
 # Settings, note preflight and recording lifecycle HTTP routes
 # ---------------------------------------------------------------------------
@@ -1039,6 +1648,30 @@ def register_meetings_api(app, current, write_guard):
                 'workspace_id': str(recording['workspace_id']),
                 'note_id': str(recording['note_id']),
             }
+
+    @app.post('/api/meetings/{mid}/adopt/preview')
+    async def preview_meeting_adoption(
+        mid: str, request: Request, row=Depends(write_guard),
+    ):
+        _require_env_enabled()
+        scope = row['scope']
+        body = await _read_json_object(request)
+        parsed = _validate_adoption_request(body, commit=False)
+        return await asyncio.to_thread(
+            _preview_meeting_adoption, scope, mid, parsed,
+        )
+
+    @app.post('/api/meetings/{mid}/adopt')
+    async def adopt_meeting(
+        mid: str, request: Request, row=Depends(write_guard),
+    ):
+        _require_env_enabled()
+        scope = row['scope']
+        body = await _read_json_object(request)
+        parsed = _validate_adoption_request(body, commit=True)
+        return await asyncio.to_thread(
+            _commit_meeting_adoption, scope, mid, parsed,
+        )
 
 
 # ---------------------------------------------------------------------------
