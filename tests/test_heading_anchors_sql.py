@@ -657,18 +657,19 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 f'/api/notes/{request_id}/headings/{anchor}',
                 f'/api/notes/{request_id}/section-backlinks',
             ):
+                statements.clear()
                 ordinary = self.http(OWNER, 'GET', path)
                 self.assertEqual(ordinary.status_code, 200, ordinary.text)
-        lowered = [sql.lower() for sql in statements]
-        self.assertTrue(any(
-            'pg_advisory_xact_lock_shared' in sql for sql in lowered
-        ))
-        self.assertFalse(any(
-            'pg_advisory_xact_lock' in sql
-            and 'pg_advisory_xact_lock_shared' not in sql
-            for sql in lowered
-        ))
-        self.assertFalse(any('for update' in sql for sql in lowered))
+                lowered = [sql.lower() for sql in statements]
+                self.assertTrue(any(
+                    'pg_advisory_xact_lock_shared' in sql for sql in lowered
+                ), path)
+                self.assertFalse(any(
+                    'pg_advisory_xact_lock' in sql
+                    and 'pg_advisory_xact_lock_shared' not in sql
+                    for sql in lowered
+                ), path)
+                self.assertFalse(any('for update' in sql for sql in lowered), path)
 
     # ---- headings, gate, CSRF, offsets --------------------------------
     def test_headings_gate_csrf_korean_nfd_bom_crlf_duplicates_and_pending(self):
@@ -1637,6 +1638,150 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                     )
                     self.assertEqual(retired.status_code, 410)
                     self.assertEqual(retired.json()['state'], 'ambiguous')
+
+    def test_edited_child_promotion_demotion_and_intact_swap_root_api(self):
+        for wrappers in ([], ['Root'], ['Book', 'Root']):
+            with self.subTest(edited_child=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                p_heading = f'{"#" * p_level} P\npbody\n'
+                x_old = f'{"#" * child_level} X\nalpha\n'
+                x_edited = f'{"#" * child_level} X\nalpha edited\n'
+                y_heading = f'{"#" * child_level} Y\nbeta\n'
+                q_heading = f'{"#" * p_level} Q\nqbody\n'
+                split_old = prefix + p_heading + x_old + y_heading
+                split_new = prefix + p_heading + x_edited + q_heading + y_heading
+                merge_old = split_new
+                merge_new = prefix + p_heading + x_edited + y_heading
+
+                note = self.save_note(split_old)
+                before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(note)['headings']
+                }
+                self.update_note(note, split_new)
+                after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(note)['headings']
+                }
+                for name in wrappers:
+                    self.assertEqual(after[name], before[name])
+                self.assertEqual(after['X'], before['X'])
+                self.assertEqual(after['Y'], before['Y'])
+                self.assertNotEqual(after['P'], before['P'])
+                self.assertNotEqual(after['Q'], before['P'])
+                retired = self.http(
+                    OWNER, 'GET', f'/api/notes/{note}/headings/{before["P"]}',
+                )
+                self.assertEqual(retired.status_code, 410)
+                self.assertEqual(retired.json()['state'], 'ambiguous')
+
+                merge_note = self.save_note(merge_old)
+                merge_before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(merge_note)['headings']
+                }
+                self.update_note(merge_note, merge_new)
+                merge_after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(merge_note)['headings']
+                }
+                for name in wrappers:
+                    self.assertEqual(merge_after[name], merge_before[name])
+                self.assertEqual(merge_after['X'], merge_before['X'])
+                self.assertEqual(merge_after['Y'], merge_before['Y'])
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                for key in ('P', 'Q'):
+                    retired = self.http(
+                        OWNER, 'GET',
+                        f'/api/notes/{merge_note}/headings/{merge_before[key]}',
+                    )
+                    self.assertEqual(retired.status_code, 410)
+                    self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        for wrappers in ([], ['Root'], ['Book', 'Root'], ['Library', 'Book', 'Root']):
+            with self.subTest(promotion=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                p_heading = f'{"#" * p_level} P\npbody\n'
+                x_heading = f'{"#" * child_level} X\nalpha\n'
+                y_child = f'{"#" * child_level} Y\nbeta\n'
+                y_promoted = f'{"#" * p_level} Y\nbeta\n'
+                promote_old = prefix + p_heading + x_heading + y_child
+                promote_new = prefix + p_heading + x_heading + y_promoted
+
+                note = self.save_note(promote_old)
+                before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(note)['headings']
+                }
+                self.update_note(note, promote_new)
+                after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(note)['headings']
+                }
+                for name in wrappers:
+                    self.assertEqual(after[name], before[name])
+                self.assertEqual(after['X'], before['X'])
+                self.assertEqual(after['Y'], before['Y'])
+                self.assertNotEqual(after['P'], before['P'])
+                retired = self.http(
+                    OWNER, 'GET', f'/api/notes/{note}/headings/{before["P"]}',
+                )
+                self.assertEqual(retired.status_code, 410)
+                self.assertEqual(retired.json()['state'], 'ambiguous')
+
+                demote_note = self.save_note(promote_new)
+                demote_before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(demote_note)['headings']
+                }
+                self.update_note(demote_note, promote_old)
+                demote_after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(demote_note)['headings']
+                }
+                for name in wrappers:
+                    self.assertEqual(demote_after[name], demote_before[name])
+                self.assertEqual(demote_after['X'], demote_before['X'])
+                self.assertEqual(demote_after['Y'], demote_before['Y'])
+                self.assertNotEqual(demote_after['P'], demote_before['P'])
+                retired = self.http(
+                    OWNER, 'GET',
+                    f'/api/notes/{demote_note}/headings/{demote_before["P"]}',
+                )
+                self.assertEqual(retired.status_code, 410)
+                self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        for prose in ('', 'rootprose\n'):
+            with self.subTest(swap_prose=bool(prose)):
+                swap = self.save_note(
+                    f'# Root\n{prose}## A\nold\n## B\nold2\n'
+                )
+                swap_before = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(swap)['headings']
+                }
+                self.update_note(
+                    swap, f'# Root\n{prose}## B\nold2\n## A\nold\n',
+                )
+                swap_after = {
+                    h['title']: h['anchor_id']
+                    for h in self.get_headings(swap)['headings']
+                }
+                self.assertEqual(swap_after, swap_before)
+                self.assertEqual(self.http(
+                    OWNER, 'GET',
+                    f'/api/notes/{swap}/headings/{swap_before["Root"]}',
+                ).status_code, 200)
 
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):

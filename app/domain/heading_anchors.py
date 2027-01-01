@@ -6,7 +6,6 @@ This module has no storage, environment, or network dependencies.
 """
 from __future__ import annotations
 
-from bisect import bisect_left, bisect_right
 from dataclasses import dataclass
 from hashlib import sha256
 
@@ -302,17 +301,14 @@ def ancestor_plan(doc: ParsedDocument):
     return parents
 
 
-def _direct_units(doc: ParsedDocument, parents):
-    """Return distinguishing units directly owned by each heading.
+def _direct_units(doc: ParsedDocument):
+    """Return distinguishing direct prose lines and word tokens per heading.
 
-    Units are direct body lines, direct body word tokens and immediate child
-    section identities. Repeated boilerplate or duplicate child sections are
-    excluded so transfer detection only observes actual redistribution.
+    Repeated boilerplate shared by multiple headings is excluded so ownership
+    transfer detection only observes actual redistribution.
     """
     lines_per_heading = []
     tokens_per_heading = []
-    children_per_heading = []
-    children_by_parent = {}
     for heading in doc.headings:
         next_start = (
             doc.headings[heading.index + 1].start
@@ -332,18 +328,6 @@ def _direct_units(doc: ParsedDocument, parents):
                     tokens.add(token)
         lines_per_heading.append(lines)
         tokens_per_heading.append(tokens)
-        children_per_heading.append(set())
-    for heading in doc.headings:
-        parent = parents[heading.index]
-        if parent is not None:
-            children_by_parent.setdefault(parent, []).append(heading.index)
-    for parent_index, child_indices in children_by_parent.items():
-        for child_index in child_indices:
-            child = doc.headings[child_index]
-            section = doc.source[child.start:child.section_end]
-            children_per_heading[parent_index].add(
-                'child:' + sha256(section).hexdigest()
-            )
     line_counts = {}
     for lines in lines_per_heading:
         for line in lines:
@@ -352,10 +336,6 @@ def _direct_units(doc: ParsedDocument, parents):
     for tokens in tokens_per_heading:
         for token in tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
-    child_counts = {}
-    for children in children_per_heading:
-        for child in children:
-            child_counts[child] = child_counts.get(child, 0) + 1
     return [
         (
             frozenset(
@@ -366,13 +346,18 @@ def _direct_units(doc: ParsedDocument, parents):
                 token for token in tokens_per_heading[index]
                 if token_counts[token] == 1
             ),
-            frozenset(
-                child for child in children_per_heading[index]
-                if child_counts[child] == 1
-            ),
         )
         for index in range(len(doc.headings))
     ]
+
+
+def _has_ancestor(parents, node, ancestor):
+    current = parents.get(node)
+    while current is not None:
+        if current == ancestor:
+            return True
+        current = parents.get(current)
+    return False
 
 
 def _old_anchor_map(
@@ -445,8 +430,8 @@ def reconcile_lineage(
     new_raw = [new_doc.heading_bytes(h) for h in new_doc.headings]
     old_parents = ancestor_plan(old_doc)
     new_parents = ancestor_plan(new_doc)
-    old_units = _direct_units(old_doc, old_parents)
-    new_units = _direct_units(new_doc, new_parents)
+    old_units = _direct_units(old_doc)
+    new_units = _direct_units(new_doc)
     old_raw_groups = {}
     for index, raw in enumerate(old_raw):
         old_raw_groups.setdefault(raw, []).append(index)
@@ -481,61 +466,10 @@ def reconcile_lineage(
         ):
             strong_candidates[old_group[0]] = new_group[0]
 
-    # Detect actual redistribution from directly owned distinguishing units:
-    # direct body lines/tokens, immediate child section identities and proven
-    # matched child anchors. Combine all evidence kinds into one ownership map
-    # per old/new parent before checking >=2 cardinality.
-    old_children = [[] for _ in range(old_count)]
-    for heading in old_doc.headings:
-        parent = old_parents[heading.index]
-        if parent is not None:
-            old_children[parent].append(heading.index)
-    old_receivers = [set() for _ in range(old_count)]
-    new_contributors = [set() for _ in range(new_count)]
-    for old_index in range(old_count):
-        for unit_kind in (0, 1, 2):
-            old_set = old_units[old_index][unit_kind]
-            if not old_set:
-                continue
-            for new_index in range(new_count):
-                if old_set & new_units[new_index][unit_kind]:
-                    old_receivers[old_index].add(new_index)
-                    new_contributors[new_index].add(old_index)
-    for old_parent_heading in range(old_count):
-        for old_child in old_children[old_parent_heading]:
-            new_child = strong_candidates.get(old_child)
-            if new_child is None:
-                continue
-            new_parent = new_parents.get(new_child)
-            if new_parent is None:
-                continue
-            old_receivers[old_parent_heading].add(new_parent)
-            new_contributors[new_parent].add(old_parent_heading)
-
-    split_old = {
-        old_index for old_index in range(old_count)
-        if len(old_receivers[old_index]) >= 2
-    }
-    merge_old = set()
-    transfer_new = set()
-    for new_index in range(new_count):
-        if len(new_contributors[new_index]) >= 2:
-            merge_old.update(new_contributors[new_index])
-            transfer_new.add(new_index)
-    for old_index in split_old:
-        transfer_new.update(old_receivers[old_index])
-
-    old_transfer = split_old | merge_old
-    strong_pairs = {
-        old_index: new_index
-        for old_index, new_index in strong_candidates.items()
-        if old_index not in old_transfer and new_index not in transfer_new
-    }
-
     # Reject conflicting raw-line and subtree proofs instead of picking one.
     conflict_old = set()
     conflict_new = set()
-    for old_index, new_index in strong_pairs.items():
+    for old_index, new_index in strong_candidates.items():
         raw_new = raw_candidates.get(old_index)
         if raw_new is not None and raw_new != new_index:
             conflict_old.add(old_index)
@@ -547,85 +481,192 @@ def reconcile_lineage(
 
     surviving_strong = {
         old_index: new_index
-        for old_index, new_index in strong_pairs.items()
+        for old_index, new_index in strong_candidates.items()
         if old_index not in conflict_old and new_index not in conflict_new
     }
-    strong_new_values = set(surviving_strong.values())
-    anchors = sorted(surviving_strong.items())
-    anchor_old_indices = [old_index for old_index, _new in anchors]
-    anchor_new_sorted = sorted(strong_new_values)
 
-    # Range alignment strictly between surviving strong boundaries: a raw
-    # heading line may survive only inside the gap bounded by the same strong
-    # predecessor/successor, never merely by ordinal or a carried neighbor.
-    gaps = {}
-    for old_index, new_index in raw_candidates.items():
-        if old_index in surviving_strong or new_index in strong_new_values:
-            continue
-        if old_index in old_transfer or new_index in transfer_new:
-            continue
-        if old_index in conflict_old or new_index in conflict_new:
-            continue
-        position = bisect_left(anchor_old_indices, old_index)
-        left_new = anchors[position - 1][1] if position > 0 else -1
-        right_new = anchors[position][1] if position < len(anchors) else new_count
-        if not left_new < new_index < right_new:
-            continue
-        cursor = bisect_right(anchor_new_sorted, left_new)
-        if cursor < len(anchor_new_sorted) and anchor_new_sorted[cursor] < right_new:
-            continue
-        gaps.setdefault((position, left_new, right_new), []).append(
-            (old_index, new_index)
-        )
-
-    range_matches = {}
-    for pairs in gaps.values():
-        ordered = sorted(pairs)
-        new_values = [new_index for _old, new_index in ordered]
-        involved = set()
-        prefix_max = -1
-        for position, new_index in enumerate(new_values):
-            if prefix_max > new_index:
-                involved.add(ordered[position][0])
-            if new_index > prefix_max:
-                prefix_max = new_index
-        suffix_min = new_count + 1
-        for position in range(len(new_values) - 1, -1, -1):
-            new_index = new_values[position]
-            if suffix_min < new_index:
-                involved.add(ordered[position][0])
-            if new_index < suffix_min:
-                suffix_min = new_index
-        for old_index, new_index in ordered:
-            if old_index not in involved:
-                range_matches[old_index] = new_index
-
-    # Ordinary range matches require aligned parents (both root or a matched
-    # old/new parent pair); reparenting needs independent unchanged-subtree proof.
-    while True:
-        accepted_map = {**surviving_strong, **range_matches}
-        removed = False
-        for old_index, new_index in list(range_matches.items()):
+    # Compute ALL candidate matches first: strong unchanged matches plus
+    # parent-scoped range-aligned edited matches. Sibling crossing checks only
+    # compare siblings within their matched parent scope, never ancestors.
+    accepted_map = dict(surviving_strong)
+    accepted_new_values = set(accepted_map.values())
+    pending_raw = {
+        old_index: new_index
+        for old_index, new_index in raw_candidates.items()
+        if old_index not in accepted_map
+        and old_index not in conflict_old
+        and new_index not in accepted_new_values
+        and new_index not in conflict_new
+    }
+    while pending_raw:
+        current_accepted = dict(accepted_map)
+        current_new_values = set(current_accepted.values())
+        scopes = {}
+        for old_index, new_index in list(pending_raw.items()):
+            if old_index in current_accepted or new_index in current_new_values:
+                del pending_raw[old_index]
+                continue
             old_parent = old_parents.get(old_index)
             new_parent = new_parents.get(new_index)
             if old_parent is None and new_parent is None:
-                continue
-            if (
+                scopes.setdefault((None, None), []).append((old_index, new_index))
+            elif (
                 old_parent is not None and new_parent is not None
-                and accepted_map.get(old_parent) == new_parent
+                and current_accepted.get(old_parent) == new_parent
+            ):
+                scopes.setdefault((old_parent, new_parent), []).append(
+                    (old_index, new_index)
+                )
+        if not scopes:
+            break
+        for (old_parent, new_parent), candidates in scopes.items():
+            valid = [
+                (old_index, new_index)
+                for old_index, new_index in candidates
+                if old_index not in current_accepted
+                and new_index not in current_new_values
+            ]
+            valid_old = {old_index for old_index, _new in valid}
+            siblings = [
+                (old_index, new_index)
+                for old_index, new_index in current_accepted.items()
+                if old_parents.get(old_index) == old_parent
+                and new_parents.get(new_index) == new_parent
+            ]
+            elements = sorted(siblings + valid, key=lambda pair: pair[0])
+            new_values = [new_index for _old, new_index in elements]
+            prefix_max = []
+            maximum = -1
+            for value in new_values:
+                prefix_max.append(maximum)
+                if value > maximum:
+                    maximum = value
+            suffix_min = [new_count + 1] * len(new_values)
+            minimum = new_count + 1
+            for position in range(len(new_values) - 1, -1, -1):
+                suffix_min[position] = minimum
+                if new_values[position] < minimum:
+                    minimum = new_values[position]
+            for position, (old_index, new_index) in enumerate(elements):
+                if old_index not in valid_old:
+                    continue
+                if (
+                    prefix_max[position] > new_index
+                    or suffix_min[position] < new_index
+                ):
+                    continue
+                accepted_map[old_index] = new_index
+            for old_index, _new in candidates:
+                pending_raw.pop(old_index, None)
+
+    matches = dict(accepted_map)
+
+    # Post-match split/merge retirement over one combined ownership graph:
+    # direct prose lines/tokens plus ALL matched child pairs (including edited
+    # retained children and renamed children proven by unique bodies).
+    prose_dest = [set() for _ in range(old_count)]
+    prose_src = [set() for _ in range(new_count)]
+    for old_index in range(old_count):
+        for unit_kind in (0, 1):
+            old_set = old_units[old_index][unit_kind]
+            if not old_set:
+                continue
+            for new_index in range(new_count):
+                if old_set & new_units[new_index][unit_kind]:
+                    prose_dest[old_index].add(new_index)
+                    prose_src[new_index].add(old_index)
+    child_dest = [set() for _ in range(old_count)]
+    child_src = [set() for _ in range(new_count)]
+    for old_child, new_child in matches.items():
+        old_parent = old_parents.get(old_child)
+        new_parent = new_parents.get(new_child)
+        if old_parent is not None:
+            child_dest[old_parent].add(new_parent)
+        if new_parent is not None:
+            child_src[new_parent].add(old_parent)
+
+    split_old = set()
+    transfer_new = set()
+    for old_parent_index in range(old_count):
+        destinations = prose_dest[old_parent_index] | child_dest[old_parent_index]
+        if not destinations:
+            continue
+        new_match = matches.get(old_parent_index)
+        effective = set()
+        for destination in destinations:
+            if new_match is not None:
+                if destination == new_match or (
+                    destination is not None
+                    and _has_ancestor(new_parents, destination, new_match)
+                ):
+                    effective.add(new_match)
+                else:
+                    effective.add(destination)
+            else:
+                effective.add(destination)
+        if len(effective) < 2:
+            continue
+        split_old.add(old_parent_index)
+        if new_match is not None:
+            transfer_new.add(new_match)
+            for destination in effective:
+                if destination is None or destination == new_match:
+                    continue
+                if _has_ancestor(new_parents, new_match, destination):
+                    continue
+                transfer_new.add(destination)
+        else:
+            for destination in effective:
+                if destination is not None:
+                    transfer_new.add(destination)
+
+    new_to_old = {new_index: old_index for old_index, new_index in matches.items()}
+    merge_old = set()
+    for new_parent_index in range(new_count):
+        old_match = new_to_old.get(new_parent_index)
+        owners = set(prose_src[new_parent_index])
+        for old_source in child_src[new_parent_index]:
+            if (
+                old_match is not None
+                and old_source is not None
+                and old_source != old_match
+                and _has_ancestor(old_parents, old_source, old_match)
             ):
                 continue
-            del range_matches[old_index]
-            removed = True
-        if not removed:
-            break
+            owners.add(old_source)
+        if len(owners) < 2:
+            continue
+        if old_match is not None:
+            merge_old.add(old_match)
+        for old_source in owners:
+            if old_source is None or old_source == old_match:
+                continue
+            if old_match is not None and _has_ancestor(
+                old_parents, old_match, old_source
+            ):
+                continue
+            merge_old.add(old_source)
+        transfer_new.add(new_parent_index)
+
+    for old_index in list(matches):
+        new_index = matches[old_index]
+        if (
+            old_index in split_old
+            or old_index in merge_old
+            or new_index in transfer_new
+        ):
+            del matches[old_index]
 
     accepted_old_to_new = {}
-    for old_index, new_index in surviving_strong.items():
-        reason = 'unchanged' if raw_candidates.get(old_index) == new_index else 'subtree'
+    for old_index, new_index in matches.items():
+        if surviving_strong.get(old_index) == new_index:
+            reason = (
+                'unchanged'
+                if raw_candidates.get(old_index) == new_index else 'subtree'
+            )
+        else:
+            reason = 'unchanged'
         accepted_old_to_new[old_index] = (new_index, reason)
-    for old_index, new_index in range_matches.items():
-        accepted_old_to_new[old_index] = (new_index, 'unchanged')
 
     accepted_new_to_old = {
         new_index: old_index

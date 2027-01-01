@@ -463,6 +463,153 @@ class HeadingLineageTests(unittest.TestCase):
             {('a', 'ambiguous'), ('b', 'ambiguous')},
         )
 
+    def test_edited_retained_child_reveals_split_and_reverse_merge(self):
+        for wrappers in ([], ['Root'], ['Book', 'Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                p_heading = f'{"#" * p_level} P\npbody\n'
+                x_old = f'{"#" * child_level} X\nalpha\n'
+                x_edited = f'{"#" * child_level} X\nalpha edited\n'
+                y_heading = f'{"#" * child_level} Y\nbeta\n'
+                q_heading = f'{"#" * p_level} Q\nqbody\n'
+                split_old_text = prefix + p_heading + x_old + y_heading
+                split_new_text = (
+                    prefix + p_heading + x_edited + q_heading + y_heading
+                )
+                merge_old_text = (
+                    prefix + p_heading + x_edited + q_heading + y_heading
+                )
+                merge_new_text = (
+                    prefix + p_heading + x_edited + y_heading
+                )
+
+                old_split = parse_headings(split_old_text)
+                new_split = parse_headings(split_new_text)
+                old_ids = [f'id-{h.title}' for h in old_split.headings]
+                split = reconcile_lineage(
+                    old_split, anchors_for(old_split, old_ids), new_split,
+                )
+                split_by_title = {
+                    new_split.headings[match.heading_index].title: match.anchor_id
+                    for match in split.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(split_by_title[name], f'id-{name}')
+                self.assertEqual(split_by_title['X'], 'id-X')
+                self.assertEqual(split_by_title['Y'], 'id-Y')
+                self.assertIsNone(split_by_title['P'])
+                self.assertIsNone(split_by_title['Q'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state) for r in split.retired},
+                    {('id-P', 'ambiguous')},
+                )
+
+                old_merge = parse_headings(merge_old_text)
+                new_merge = parse_headings(merge_new_text)
+                merge_ids = [f'id-{h.title}' for h in old_merge.headings]
+                merged = reconcile_lineage(
+                    old_merge, anchors_for(old_merge, merge_ids), new_merge,
+                )
+                merged_by_title = {
+                    new_merge.headings[match.heading_index].title: match.anchor_id
+                    for match in merged.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(merged_by_title[name], f'id-{name}')
+                self.assertEqual(merged_by_title['X'], 'id-X')
+                self.assertEqual(merged_by_title['Y'], 'id-Y')
+                self.assertIsNone(merged_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+                    {
+                        ('id-P', 'ambiguous', 'merge'),
+                        ('id-Q', 'ambiguous', 'merge'),
+                    },
+                )
+
+    def test_promotion_and_demotion_all_wrapper_depths_preserve_ancestors(self):
+        for wrappers in ([], ['Root'], ['Book', 'Root'], ['Library', 'Book', 'Root']):
+            with self.subTest(wrappers=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                p_level = len(wrappers) + 1
+                child_level = p_level + 1
+                p_heading = f'{"#" * p_level} P\npbody\n'
+                x_heading = f'{"#" * child_level} X\nalpha\n'
+                y_child = f'{"#" * child_level} Y\nbeta\n'
+                y_promoted = f'{"#" * p_level} Y\nbeta\n'
+                promote_old_text = prefix + p_heading + x_heading + y_child
+                promote_new_text = prefix + p_heading + x_heading + y_promoted
+                old_ids = [
+                    f'id-{heading.title}'
+                    for heading in parse_headings(promote_old_text).headings
+                ]
+                old_promote = parse_headings(promote_old_text)
+                new_promote = parse_headings(promote_new_text)
+                promoted = reconcile_lineage(
+                    old_promote, anchors_for(old_promote, old_ids), new_promote,
+                )
+                promote_by_title = {
+                    new_promote.headings[match.heading_index].title: match.anchor_id
+                    for match in promoted.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(promote_by_title[name], f'id-{name}')
+                self.assertEqual(promote_by_title['X'], 'id-X')
+                self.assertEqual(promote_by_title['Y'], 'id-Y')
+                self.assertIsNone(promote_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state) for r in promoted.retired},
+                    {('id-P', 'ambiguous')},
+                )
+
+                old_demote = parse_headings(promote_new_text)
+                new_demote = parse_headings(promote_old_text)
+                demoted = reconcile_lineage(
+                    old_demote, anchors_for(old_demote, old_ids), new_demote,
+                )
+                demote_by_title = {
+                    new_demote.headings[match.heading_index].title: match.anchor_id
+                    for match in demoted.new_headings
+                }
+                for name in wrappers:
+                    self.assertEqual(demote_by_title[name], f'id-{name}')
+                self.assertEqual(demote_by_title['X'], 'id-X')
+                self.assertEqual(demote_by_title['Y'], 'id-Y')
+                self.assertIsNone(demote_by_title['P'])
+                self.assertEqual(
+                    {(r.anchor_id, r.state) for r in demoted.retired},
+                    {('id-P', 'ambiguous')},
+                )
+
+    def test_intact_sibling_swap_preserves_enclosing_root_with_or_without_prose(self):
+        for prose in ('', 'rootprose\n'):
+            with self.subTest(prose=bool(prose)):
+                old = parse_headings(
+                    f'# Root\n{prose}## A\nold\n## B\nold2\n'
+                )
+                new = parse_headings(
+                    f'# Root\n{prose}## B\nold2\n## A\nold\n'
+                )
+                decision = reconcile_lineage(
+                    old, anchors_for(old, ['root', 'a', 'b']), new,
+                )
+                by_title = {
+                    new.headings[match.heading_index].title: match.anchor_id
+                    for match in decision.new_headings
+                }
+                self.assertEqual(by_title['Root'], 'root')
+                self.assertEqual(by_title['A'], 'a')
+                self.assertEqual(by_title['B'], 'b')
+                self.assertEqual(decision.retired, ())
+
     def test_nested_split_and_merge_below_shared_root(self):
         old_split = parse_headings(
             '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n'
