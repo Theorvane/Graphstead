@@ -323,12 +323,7 @@ def continue_backfill_in_transaction(c, batch_size=None):
     if state is not None and state['completed']:
         return _completed_backfill(state)
     c.execute('SELECT pg_advisory_xact_lock(%s)', (POLICY_LOCK,))
-    state = c.execute(
-        'SELECT last_workspace_id,last_note_id,completed '
-        'FROM note_heading_anchor_backfill WHERE id=1'
-    ).fetchone()
-    if state is not None and state['completed']:
-        return _completed_backfill(state)
+    # _backfill_batch rechecks completed under FOR UPDATE before advancing.
     return _backfill_batch(c, size)
 
 

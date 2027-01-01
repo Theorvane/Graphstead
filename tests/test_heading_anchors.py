@@ -352,6 +352,117 @@ class HeadingLineageTests(unittest.TestCase):
         )
         self.assertEqual(nested_decision.retired, ())
 
+    def test_reparented_rewritten_child_retires_while_in_place_parent_edit_survives(self):
+        old = parse_headings('# Left\nleft\n## Child\nold\n')
+        new = parse_headings(
+            '# Left\nleft\n# Right\nright\n## Child\nunrelated\n'
+        )
+        decision = reconcile_lineage(
+            old, anchors_for(old, ['left', 'child']), new,
+        )
+        by_title = {
+            new.headings[m.heading_index].title: m.anchor_id
+            for m in decision.new_headings
+        }
+        self.assertEqual(by_title['Left'], 'left')
+        self.assertIsNone(by_title['Right'])
+        self.assertIsNone(by_title['Child'])
+        self.assertIn(
+            ('child', 'ambiguous'),
+            [(r.anchor_id, r.state) for r in decision.retired],
+        )
+
+    def test_prose_plus_child_split_merge_and_renamed_child_transfer(self):
+        wrappers = '# Book\nbook\n## Root\nroot\n'
+        old_split_text = (
+            wrappers + '### P\nprose\n#### Y\nbeta\n'
+        )
+        new_split_text = (
+            wrappers + '### P\nprose\n### Q\nqbody\n#### Y\nbeta\n'
+        )
+        old_split = parse_headings(old_split_text)
+        new_split = parse_headings(new_split_text)
+        split = reconcile_lineage(
+            old_split,
+            anchors_for(old_split, ['book', 'root', 'p', 'y']),
+            new_split,
+        )
+        split_by_title = {
+            new_split.headings[m.heading_index].title: m.anchor_id
+            for m in split.new_headings
+        }
+        self.assertEqual(split_by_title['Book'], 'book')
+        self.assertEqual(split_by_title['Root'], 'root')
+        self.assertIsNone(split_by_title['P'])
+        self.assertIsNone(split_by_title['Q'])
+        self.assertEqual(split_by_title['Y'], 'y')
+        self.assertIn(
+            ('p', 'ambiguous', 'split'),
+            [(r.anchor_id, r.state, r.reason) for r in split.retired],
+        )
+
+        old_merge = parse_headings(new_split_text)
+        new_merge = parse_headings(old_split_text)
+        merged = reconcile_lineage(
+            old_merge,
+            anchors_for(old_merge, ['book', 'root', 'p', 'q', 'y']),
+            new_merge,
+        )
+        merged_by_title = {
+            new_merge.headings[m.heading_index].title: m.anchor_id
+            for m in merged.new_headings
+        }
+        self.assertEqual(merged_by_title['Book'], 'book')
+        self.assertEqual(merged_by_title['Root'], 'root')
+        self.assertIsNone(merged_by_title['P'])
+        self.assertEqual(merged_by_title['Y'], 'y')
+        self.assertEqual(
+            {(r.anchor_id, r.state, r.reason) for r in merged.retired},
+            {('p', 'ambiguous', 'merge'), ('q', 'ambiguous', 'merge')},
+        )
+
+        rename_old = parse_headings(
+            '# P\n## X\nalpha\n## Y\nbeta\n'
+        )
+        rename_new = parse_headings(
+            '# P\n## X\nalpha\n# Q\n## New Y\nbeta\n'
+        )
+        rename_transfer = reconcile_lineage(
+            rename_old,
+            anchors_for(rename_old, ['p', 'x', 'y']),
+            rename_new,
+        )
+        rename_by_title = {
+            rename_new.headings[m.heading_index].title: m.anchor_id
+            for m in rename_transfer.new_headings
+        }
+        self.assertIsNone(rename_by_title['P'])
+        self.assertIsNone(rename_by_title['Q'])
+        self.assertEqual(rename_by_title['X'], 'x')
+        self.assertEqual(rename_by_title['New Y'], 'y')
+        self.assertEqual(
+            [(r.anchor_id, r.state, r.reason) for r in rename_transfer.retired],
+            [('p', 'ambiguous', 'split')],
+        )
+
+    def test_sibling_crossing_retires_siblings_but_preserves_enclosing_root(self):
+        old = parse_headings('# Root\n## A\nold\n## B\nold2\n')
+        new = parse_headings('# Root\n## B\nedited2\n## A\nedited\n')
+        decision = reconcile_lineage(
+            old, anchors_for(old, ['root', 'a', 'b']), new,
+        )
+        by_title = {
+            new.headings[m.heading_index].title: m.anchor_id
+            for m in decision.new_headings
+        }
+        self.assertEqual(by_title['Root'], 'root')
+        self.assertIsNone(by_title['A'])
+        self.assertIsNone(by_title['B'])
+        self.assertEqual(
+            {(r.anchor_id, r.state) for r in decision.retired},
+            {('a', 'ambiguous'), ('b', 'ambiguous')},
+        )
+
     def test_nested_split_and_merge_below_shared_root(self):
         old_split = parse_headings(
             '# Root\nroot\n## P\np\n### X\nx\n### Y\ny\n'

@@ -462,42 +462,6 @@ def reconcile_lineage(
         if body.strip(b' \t\r\n'):
             new_body_groups.setdefault(sha256(body).hexdigest(), []).append(index)
 
-    # Detect actual redistribution from directly owned distinguishing units:
-    # direct body lines/tokens and immediate child section identities. Pure
-    # one-to-one renames/moves keep a single receiver or contributor and are
-    # therefore never classified as split/merge.
-    split_old = set()
-    merge_old = set()
-    transfer_new = set()
-    for old_index in range(old_count):
-        for unit_kind in (0, 1, 2):
-            old_set = old_units[old_index][unit_kind]
-            if not old_set:
-                continue
-            receivers = {
-                new_index
-                for new_index in range(new_count)
-                if old_set & new_units[new_index][unit_kind]
-            }
-            if len(receivers) >= 2:
-                split_old.add(old_index)
-                transfer_new.update(receivers)
-    for new_index in range(new_count):
-        for unit_kind in (0, 1, 2):
-            new_set = new_units[new_index][unit_kind]
-            if not new_set:
-                continue
-            contributors = {
-                old_index
-                for old_index in range(old_count)
-                if new_set & old_units[old_index][unit_kind]
-            }
-            if len(contributors) >= 2:
-                merge_old.update(contributors)
-                transfer_new.add(new_index)
-
-    old_transfer = split_old | merge_old
-
     raw_candidates = {}
     for raw, old_group in old_raw_groups.items():
         new_group = new_raw_groups.get(raw)
@@ -507,8 +471,7 @@ def reconcile_lineage(
         new_index: old_index for old_index, new_index in raw_candidates.items()
     }
 
-    # Unique unchanged nonempty subtree bodies are strong anchors.
-    strong_pairs = {}
+    strong_candidates = {}
     for digest, old_group in old_body_groups.items():
         new_group = new_body_groups.get(digest)
         if (
@@ -516,11 +479,58 @@ def reconcile_lineage(
             and len(old_group) == 1 and len(new_group) == 1
             and old_bodies[old_group[0]] == new_bodies[new_group[0]]
         ):
-            old_index = old_group[0]
-            new_index = new_group[0]
-            if old_index in old_transfer or new_index in transfer_new:
+            strong_candidates[old_group[0]] = new_group[0]
+
+    # Detect actual redistribution from directly owned distinguishing units:
+    # direct body lines/tokens, immediate child section identities and proven
+    # matched child anchors. Combine all evidence kinds into one ownership map
+    # per old/new parent before checking >=2 cardinality.
+    old_children = [[] for _ in range(old_count)]
+    for heading in old_doc.headings:
+        parent = old_parents[heading.index]
+        if parent is not None:
+            old_children[parent].append(heading.index)
+    old_receivers = [set() for _ in range(old_count)]
+    new_contributors = [set() for _ in range(new_count)]
+    for old_index in range(old_count):
+        for unit_kind in (0, 1, 2):
+            old_set = old_units[old_index][unit_kind]
+            if not old_set:
                 continue
-            strong_pairs[old_index] = new_index
+            for new_index in range(new_count):
+                if old_set & new_units[new_index][unit_kind]:
+                    old_receivers[old_index].add(new_index)
+                    new_contributors[new_index].add(old_index)
+    for old_parent_heading in range(old_count):
+        for old_child in old_children[old_parent_heading]:
+            new_child = strong_candidates.get(old_child)
+            if new_child is None:
+                continue
+            new_parent = new_parents.get(new_child)
+            if new_parent is None:
+                continue
+            old_receivers[old_parent_heading].add(new_parent)
+            new_contributors[new_parent].add(old_parent_heading)
+
+    split_old = {
+        old_index for old_index in range(old_count)
+        if len(old_receivers[old_index]) >= 2
+    }
+    merge_old = set()
+    transfer_new = set()
+    for new_index in range(new_count):
+        if len(new_contributors[new_index]) >= 2:
+            merge_old.update(new_contributors[new_index])
+            transfer_new.add(new_index)
+    for old_index in split_old:
+        transfer_new.update(old_receivers[old_index])
+
+    old_transfer = split_old | merge_old
+    strong_pairs = {
+        old_index: new_index
+        for old_index, new_index in strong_candidates.items()
+        if old_index not in old_transfer and new_index not in transfer_new
+    }
 
     # Reject conflicting raw-line and subtree proofs instead of picking one.
     conflict_old = set()
@@ -568,18 +578,54 @@ def reconcile_lineage(
             (old_index, new_index)
         )
 
+    range_matches = {}
+    for pairs in gaps.values():
+        ordered = sorted(pairs)
+        new_values = [new_index for _old, new_index in ordered]
+        involved = set()
+        prefix_max = -1
+        for position, new_index in enumerate(new_values):
+            if prefix_max > new_index:
+                involved.add(ordered[position][0])
+            if new_index > prefix_max:
+                prefix_max = new_index
+        suffix_min = new_count + 1
+        for position in range(len(new_values) - 1, -1, -1):
+            new_index = new_values[position]
+            if suffix_min < new_index:
+                involved.add(ordered[position][0])
+            if new_index < suffix_min:
+                suffix_min = new_index
+        for old_index, new_index in ordered:
+            if old_index not in involved:
+                range_matches[old_index] = new_index
+
+    # Ordinary range matches require aligned parents (both root or a matched
+    # old/new parent pair); reparenting needs independent unchanged-subtree proof.
+    while True:
+        accepted_map = {**surviving_strong, **range_matches}
+        removed = False
+        for old_index, new_index in list(range_matches.items()):
+            old_parent = old_parents.get(old_index)
+            new_parent = new_parents.get(new_index)
+            if old_parent is None and new_parent is None:
+                continue
+            if (
+                old_parent is not None and new_parent is not None
+                and accepted_map.get(old_parent) == new_parent
+            ):
+                continue
+            del range_matches[old_index]
+            removed = True
+        if not removed:
+            break
+
     accepted_old_to_new = {}
     for old_index, new_index in surviving_strong.items():
         reason = 'unchanged' if raw_candidates.get(old_index) == new_index else 'subtree'
         accepted_old_to_new[old_index] = (new_index, reason)
-    for pairs in gaps.values():
-        ordered = sorted(pairs)
-        if all(
-            ordered[index][1] < ordered[index + 1][1]
-            for index in range(len(ordered) - 1)
-        ):
-            for old_index, new_index in ordered:
-                accepted_old_to_new[old_index] = (new_index, 'unchanged')
+    for old_index, new_index in range_matches.items():
+        accepted_old_to_new[old_index] = (new_index, 'unchanged')
 
     accepted_new_to_old = {
         new_index: old_index

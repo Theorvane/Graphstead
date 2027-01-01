@@ -53,25 +53,6 @@ class HeadingFakeS3:
         return {'Body': io.BytesIO(data), 'ContentLength': len(data)}
 
 
-class RecordingDB:
-    def __init__(self, factory, statements):
-        self.factory = factory
-        self.statements = statements
-        self.fixture = None
-
-    def __enter__(self):
-        self.fixture = self.factory()
-        self.fixture.__enter__()
-        return self
-
-    def __exit__(self, *args):
-        return self.fixture.__exit__(*args)
-
-    def execute(self, sql, args=None):
-        self.statements.append((str(sql), args))
-        return self.fixture.execute(sql, args)
-
-
 class ShortObjectStream:
     def __init__(self, data, limit=4):
         self.data = data
@@ -655,12 +636,18 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                 'AND s.evaluated_rev=n.rev)'
             ).fetchone()['n'], 0)
         # Completed backfill fast path: ordinary GETs take no exclusive policy
-        # lock and no FOR UPDATE on the cursor row.
+        # lock and no FOR UPDATE on the cursor row, while the shared delivery
+        # policy gate still runs.
         anchor = response.json()['headings'][0]['anchor_id']
         statements = []
+        real_execute = SQLFixture.execute
+
+        def spy_execute(fixture, sql, args=None):
+            statements.append(str(sql))
+            return real_execute(fixture, sql, args)
+
         with patch.object(
-            heading_anchor_store, 'db',
-            lambda: RecordingDB(self.db, statements),
+            SQLFixture, 'execute', new=spy_execute,
         ), patch.object(
             heading_anchor_store, '_backfill_batch',
             side_effect=AssertionError('completed backfill must not run a batch'),
@@ -672,12 +659,16 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
             ):
                 ordinary = self.http(OWNER, 'GET', path)
                 self.assertEqual(ordinary.status_code, 200, ordinary.text)
-        self.assertFalse(any(
-            'pg_advisory_xact_lock' in sql.lower() for sql, _args in statements
+        lowered = [sql.lower() for sql in statements]
+        self.assertTrue(any(
+            'pg_advisory_xact_lock_shared' in sql for sql in lowered
         ))
         self.assertFalse(any(
-            'for update' in sql.lower() for sql, _args in statements
+            'pg_advisory_xact_lock' in sql
+            and 'pg_advisory_xact_lock_shared' not in sql
+            for sql in lowered
         ))
+        self.assertFalse(any('for update' in sql for sql in lowered))
 
     # ---- headings, gate, CSRF, offsets --------------------------------
     def test_headings_gate_csrf_korean_nfd_bom_crlf_duplicates_and_pending(self):
@@ -1467,6 +1458,119 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         self.assertEqual(nested_after['Renamed'], nested_before['P'])
         self.assertEqual(nested_after['X'], nested_before['X'])
         self.assertEqual(nested_after['Y'], nested_before['Y'])
+
+        reparented = self.save_note('# Left\nleft\n## Child\nold\n')
+        reparented_child = self.anchor_for(reparented, 'Child')
+        self.update_note(
+            reparented,
+            '# Left\nleft\n# Right\nright\n## Child\nunrelated\n',
+        )
+        reparented_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(reparented)['headings']
+        }
+        self.assertNotEqual(reparented_after['Child'], reparented_child)
+        retired_child = self.http(
+            OWNER, 'GET',
+            f'/api/notes/{reparented}/headings/{reparented_child}',
+        )
+        self.assertEqual(retired_child.status_code, 410)
+        self.assertEqual(retired_child.json()['state'], 'ambiguous')
+
+        siblings = self.save_note('# Root\n## A\nold\n## B\nold2\n')
+        siblings_before = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(siblings)['headings']
+        }
+        self.update_note(siblings, '# Root\n## B\nedited2\n## A\nedited\n')
+        siblings_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(siblings)['headings']
+        }
+        self.assertEqual(siblings_after['Root'], siblings_before['Root'])
+        self.assertNotEqual(siblings_after['A'], siblings_before['A'])
+        self.assertNotEqual(siblings_after['B'], siblings_before['B'])
+        self.assertEqual(
+            self.http(
+                OWNER, 'GET',
+                f'/api/notes/{siblings}/headings/{siblings_before["Root"]}',
+            ).status_code, 200,
+        )
+        for old_id in (siblings_before['A'], siblings_before['B']):
+            retired = self.http(
+                OWNER, 'GET', f'/api/notes/{siblings}/headings/{old_id}',
+            )
+            self.assertEqual(retired.status_code, 410)
+            self.assertEqual(retired.json()['state'], 'ambiguous')
+
+    def test_prose_child_transfers_and_renamed_child_api(self):
+        wrappers = '# Book\nbook\n## Root\nroot\n'
+        split_old = wrappers + '### P\nprose\n#### Y\nbeta\n'
+        split_new = wrappers + '### P\nprose\n### Q\nqbody\n#### Y\nbeta\n'
+        split_note = self.save_note(split_old)
+        split_before = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(split_note)['headings']
+        }
+        self.update_note(split_note, split_new)
+        split_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(split_note)['headings']
+        }
+        self.assertEqual(split_after['Book'], split_before['Book'])
+        self.assertEqual(split_after['Root'], split_before['Root'])
+        self.assertEqual(split_after['Y'], split_before['Y'])
+        self.assertNotEqual(split_after['P'], split_before['P'])
+        self.assertNotEqual(split_after['Q'], split_before['P'])
+        retired = self.http(
+            OWNER, 'GET',
+            f'/api/notes/{split_note}/headings/{split_before["P"]}',
+        )
+        self.assertEqual(retired.status_code, 410)
+        self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        merge_note = self.save_note(split_new)
+        merge_before = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(merge_note)['headings']
+        }
+        self.update_note(merge_note, split_old)
+        merge_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(merge_note)['headings']
+        }
+        self.assertEqual(merge_after['Book'], merge_before['Book'])
+        self.assertEqual(merge_after['Root'], merge_before['Root'])
+        self.assertEqual(merge_after['Y'], merge_before['Y'])
+        self.assertNotEqual(merge_after['P'], merge_before['P'])
+        for old_key in ('P', 'Q'):
+            retired = self.http(
+                OWNER, 'GET',
+                f'/api/notes/{merge_note}/headings/{merge_before[old_key]}',
+            )
+            self.assertEqual(retired.status_code, 410)
+            self.assertEqual(retired.json()['state'], 'ambiguous')
+
+        renamed_note = self.save_note('# P\n## X\nalpha\n## Y\nbeta\n')
+        renamed_before = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(renamed_note)['headings']
+        }
+        self.update_note(renamed_note, '# P\n## X\nalpha\n# Q\n## New Y\nbeta\n')
+        renamed_after = {
+            h['title']: h['anchor_id']
+            for h in self.get_headings(renamed_note)['headings']
+        }
+        self.assertEqual(renamed_after['X'], renamed_before['X'])
+        self.assertEqual(renamed_after['New Y'], renamed_before['Y'])
+        self.assertNotEqual(renamed_after['P'], renamed_before['P'])
+        self.assertNotEqual(renamed_after['Q'], renamed_before['P'])
+        retired_p = self.http(
+            OWNER, 'GET',
+            f'/api/notes/{renamed_note}/headings/{renamed_before["P"]}',
+        )
+        self.assertEqual(retired_p.status_code, 410)
+        self.assertEqual(retired_p.json()['state'], 'ambiguous')
 
     def test_deep_nested_split_merge_and_outer_ancestors_api(self):
         nested_cases = [
