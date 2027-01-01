@@ -309,6 +309,7 @@ def _direct_units(doc: ParsedDocument):
     """
     lines_per_heading = []
     tokens_per_heading = []
+    line_tokens_per_heading = []
     for heading in doc.headings:
         next_start = (
             doc.headings[heading.index + 1].start
@@ -322,12 +323,17 @@ def _direct_units(doc: ParsedDocument):
             if line:
                 lines.add(line.decode('utf-8'))
         tokens = set()
+        line_tokens = {}
         for line in lines:
-            for token in line.split():
-                if any(char.isalnum() or char == '_' for char in token):
-                    tokens.add(token)
+            current = {
+                token for token in line.split()
+                if any(char.isalnum() or char == '_' for char in token)
+            }
+            line_tokens[line] = current
+            tokens.update(current)
         lines_per_heading.append(lines)
         tokens_per_heading.append(tokens)
+        line_tokens_per_heading.append(line_tokens)
     line_counts = {}
     for lines in lines_per_heading:
         for line in lines:
@@ -336,19 +342,25 @@ def _direct_units(doc: ParsedDocument):
     for tokens in tokens_per_heading:
         for token in tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
-    return [
-        (
-            frozenset(
-                line for line in lines_per_heading[index]
-                if line_counts[line] == 1
-            ),
-            frozenset(
-                token for token in tokens_per_heading[index]
-                if token_counts[token] == 1
-            ),
+    units = []
+    for index in range(len(doc.headings)):
+        unique_lines = frozenset(
+            line for line in lines_per_heading[index]
+            if line_counts[line] == 1
         )
-        for index in range(len(doc.headings))
-    ]
+        unique_tokens = frozenset(
+            token for token in tokens_per_heading[index]
+            if token_counts[token] == 1
+        )
+        unique_line_tokens = {
+            line: frozenset(
+                token for token in line_tokens_per_heading[index][line]
+                if token_counts[token] == 1
+            )
+            for line in unique_lines
+        }
+        units.append((unique_lines, unique_tokens, unique_line_tokens))
+    return units
 
 
 def _has_ancestor(parents, node, ancestor):
@@ -502,10 +514,21 @@ def reconcile_lineage(
         for index in new_siblings:
             new_by_raw.setdefault(new_raw[index], []).append(index)
         claims = set()
+        repeated_raws = set()
         for raw, old_occurrences in old_by_raw.items():
             new_occurrences = new_by_raw.get(raw, [])
             if len(old_occurrences) == 1 and len(new_occurrences) == 1:
                 claims.add((old_occurrences[0], new_occurrences[0]))
+            if len(old_occurrences) > 1 or len(new_occurrences) > 1:
+                repeated_raws.add(raw)
+        if not repeated_raws:
+            return claims
+        old_position = {
+            index: position for position, index in enumerate(old_siblings)
+        }
+        new_position = {
+            index: position for position, index in enumerate(new_siblings)
+        }
         anchors = []
         for old_index, new_index in snapshot.items():
             if (
@@ -513,40 +536,46 @@ def reconcile_lineage(
                 or new_parents.get(new_index) != new_parent
             ):
                 continue
-            crossing = False
-            for other_old, other_new in snapshot.items():
-                if other_old == old_index:
-                    continue
-                if (
-                    old_parents.get(other_old) != old_parent
-                    or new_parents.get(other_new) != new_parent
-                ):
-                    continue
-                if (old_index - other_old) * (new_index - other_new) < 0:
-                    crossing = True
-                    break
-            if not crossing:
-                anchors.append((old_index, new_index))
+            anchors.append((
+                old_position[old_index], old_index,
+                new_position[new_index], new_index,
+            ))
         anchors.sort()
-        for position in range(len(anchors) - 1):
-            left_old, left_new = anchors[position]
-            right_old, right_new = anchors[position + 1]
-            old_gap = [
-                index for index in old_siblings
-                if left_old < index < right_old
-            ]
-            new_gap = [
-                index for index in new_siblings
-                if left_new < index < right_new
-            ]
+        new_positions = [anchor[2] for anchor in anchors]
+        prefix_max = []
+        maximum = -1
+        for value in new_positions:
+            prefix_max.append(maximum)
+            if value > maximum:
+                maximum = value
+        suffix_min = [len(new_siblings) + 1] * len(new_positions)
+        minimum = len(new_siblings) + 1
+        for position in range(len(new_positions) - 1, -1, -1):
+            suffix_min[position] = minimum
+            if new_positions[position] < minimum:
+                minimum = new_positions[position]
+        aligned = [
+            anchor for position, anchor in enumerate(anchors)
+            if prefix_max[position] <= anchor[2]
+            and suffix_min[position] >= anchor[2]
+        ]
+        for left, right in zip(aligned, aligned[1:]):
+            old_gap = old_siblings[left[0] + 1:right[0]]
+            new_gap = new_siblings[left[2] + 1:right[2]]
             if not old_gap or not new_gap:
                 continue
             old_gap_by_raw = {}
             for index in old_gap:
-                old_gap_by_raw.setdefault(old_raw[index], []).append(index)
+                raw = old_raw[index]
+                if raw in repeated_raws:
+                    old_gap_by_raw.setdefault(raw, []).append(index)
+            if not old_gap_by_raw:
+                continue
             new_gap_by_raw = {}
             for index in new_gap:
-                new_gap_by_raw.setdefault(new_raw[index], []).append(index)
+                raw = new_raw[index]
+                if raw in old_gap_by_raw:
+                    new_gap_by_raw.setdefault(raw, []).append(index)
             for raw, old_occurrences in old_gap_by_raw.items():
                 new_occurrences = new_gap_by_raw.get(raw, [])
                 if (
@@ -572,9 +601,6 @@ def reconcile_lineage(
         scopes.sort(key=lambda pair: -1 if pair[0] is None else pair[0])
         scope_claims = []
         for old_parent, new_parent in scopes:
-            if old_parent is not None:
-                if snapshot.get(old_parent) != new_parent:
-                    continue
             claims = scope_raw_claims(old_parent, new_parent, snapshot)
             scope_claims.append((old_parent, new_parent, claims))
             for old_index, new_index in claims:
@@ -596,7 +622,6 @@ def reconcile_lineage(
                 del accepted_map[old_index]
                 removed = True
         if removed:
-            progress = True
             continue
         for old_parent, new_parent, claims in scope_claims:
             if old_parent is not None:
@@ -663,15 +688,53 @@ def reconcile_lineage(
     # promoted/demoted children receive distinct boundary tokens per section.
     prose_dest = [set() for _ in range(old_count)]
     prose_src = [set() for _ in range(new_count)]
+    old_line_owner = {}
+    new_line_owner = {}
+    old_token_owner = {}
+    new_token_owner = {}
+    old_all_tokens = set()
+    new_all_tokens = set()
     for old_index in range(old_count):
-        for unit_kind in (0, 1):
-            old_set = old_units[old_index][unit_kind]
-            if not old_set:
+        lines, tokens, _line_tokens = old_units[old_index]
+        for line in lines:
+            old_line_owner[line] = old_index
+        for token in tokens:
+            old_token_owner[token] = old_index
+            old_all_tokens.add(token)
+    for new_index in range(new_count):
+        lines, tokens, _line_tokens = new_units[new_index]
+        for line in lines:
+            new_line_owner[line] = new_index
+        for token in tokens:
+            new_token_owner[token] = new_index
+            new_all_tokens.add(token)
+
+    def add_prose_edge(old_index, new_index):
+        prose_dest[old_index].add(new_index)
+        prose_src[new_index].add(old_index)
+
+    for old_index in range(old_count):
+        lines, _tokens, line_tokens = old_units[old_index]
+        for line in lines:
+            new_index = new_line_owner.get(line)
+            if new_index is not None:
+                add_prose_edge(old_index, new_index)
+        for token_set in line_tokens.values():
+            if len(token_set) < 2 or not token_set <= new_all_tokens:
                 continue
-            for new_index in range(new_count):
-                if old_set & new_units[new_index][unit_kind]:
-                    prose_dest[old_index].add(new_index)
-                    prose_src[new_index].add(old_index)
+            for token in token_set:
+                new_index = new_token_owner.get(token)
+                if new_index is not None:
+                    add_prose_edge(old_index, new_index)
+    for new_index in range(new_count):
+        _lines, _tokens, line_tokens = new_units[new_index]
+        for token_set in line_tokens.values():
+            if len(token_set) < 2 or not token_set <= old_all_tokens:
+                continue
+            for token in token_set:
+                old_index = old_token_owner.get(token)
+                if old_index is not None:
+                    add_prose_edge(old_index, new_index)
     child_edges = set(matches.items())
     for digest, old_group in old_section_groups.items():
         new_group = new_section_groups.get(digest)
@@ -694,6 +757,50 @@ def reconcile_lineage(
             child_inputs.setdefault(new_parent, []).append(
                 (old_parent, old_child, new_child)
             )
+
+    new_matched_old = {
+        new_index: old_index for old_index, new_index in matches.items()
+    }
+
+    def ancestor_chain(parents, node):
+        chain = []
+        current = parents.get(node)
+        while current is not None:
+            chain.append(current)
+            current = parents.get(current)
+        chain.reverse()
+        return chain
+
+    # A proven descendant can cross between peer containers even when an
+    # intermediate heading was edited or lost its ID. Attribute such crossings
+    # to the first diverging ancestor containers on each side.
+    for old_child, new_child in child_edges:
+        old_direct = old_parents.get(old_child)
+        new_direct = new_parents.get(new_child)
+        if old_direct is None or new_direct is None:
+            continue
+        if matches.get(old_direct) == new_direct:
+            continue
+        old_chain = ancestor_chain(old_parents, old_child)
+        new_chain = ancestor_chain(new_parents, new_child)
+        common = 0
+        limit = min(len(old_chain), len(new_chain))
+        while common < limit and (
+            matches.get(old_chain[common]) == new_chain[common]
+        ):
+            common += 1
+        if common >= len(old_chain) or common >= len(new_chain):
+            continue
+        old_container = old_chain[common]
+        new_container = new_chain[common]
+        if old_direct == old_container and new_direct == new_container:
+            continue
+        child_links.setdefault(old_container, []).append(
+            (old_child, new_child, new_container)
+        )
+        child_inputs.setdefault(new_container, []).append(
+            (old_container, old_child, new_child)
+        )
 
     def matched_ancestor_destination(old_parent_index, destination):
         ancestor = old_parents.get(old_parent_index)
@@ -775,14 +882,7 @@ def reconcile_lineage(
         old_match = new_to_old.get(new_parent_index)
         prose_owners = set(prose_src[new_parent_index])
         children = child_inputs.get(new_parent_index, [])
-        contributing = set()
-        for old_source in prose_owners:
-            if (
-                old_match is None
-                and enclosing_matched_container(old_source, new_parent_index)
-            ):
-                continue
-            contributing.add(old_source)
+        contributing = set(prose_owners)
         fresh_child_source = False
         for old_source, _old_child, _new_child in children:
             if (

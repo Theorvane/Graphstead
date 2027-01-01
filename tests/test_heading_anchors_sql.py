@@ -2294,6 +2294,130 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
         for old_id in old_notes:
             assert_retired_ambiguous(tie_note, old_id)
 
+    def test_round8_enclosing_prose_edited_branch_and_common_token_api(self):
+        def headings_by_title(nid):
+            return {
+                heading['title']: heading['anchor_id']
+                for heading in self.get_headings(nid)['headings']
+            }
+
+        def assert_retired_ambiguous(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 410, response.text)
+            self.assertEqual(response.json()['state'], 'ambiguous')
+
+        def assert_live(nid, anchor_id):
+            response = self.http(
+                OWNER, 'GET', f'/api/notes/{nid}/headings/{anchor_id}',
+            )
+            self.assertEqual(response.status_code, 200, response.text)
+
+        # P1.1: enclosing P's own prose transfer into New still retires P/Q.
+        for wrappers in ([], ['Root']):
+            with self.subTest(enclosing_prose=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                parent_level = len(wrappers) + 1
+                child_level = parent_level + 1
+                old_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\nalpha\n'
+                    + f'{"#" * parent_level} Q\nbeta\n'
+                )
+                new_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\nunrelated\n'
+                    + f'{"#" * child_level} New\nalpha\nbeta\n'
+                )
+                note = self.save_note(old_body)
+                before = headings_by_title(note)
+                self.update_note(note, new_body)
+                after = headings_by_title(note)
+                for name in wrappers:
+                    self.assertEqual(after[name], before[name])
+                    assert_live(note, before[name])
+                self.assertNotEqual(after['P'], before['P'])
+                self.assertNotEqual(after['New'], before['P'])
+                for key in ('P', 'Q'):
+                    assert_retired_ambiguous(note, before[key])
+
+        # P1.2: edited intermediate Y still attributes Z crossing P <-> Q.
+        for wrappers in ([], ['Root']):
+            with self.subTest(edited_branch=wrappers):
+                prefix = ''
+                for index, name in enumerate(wrappers):
+                    level = index + 1
+                    prefix += f'{"#" * level} {name}\n{name}body\n'
+                parent_level = len(wrappers) + 1
+                child_level = parent_level + 1
+                grandchild_level = child_level + 1
+                old_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * child_level} Y\nbeta\n'
+                    + f'{"#" * grandchild_level} Z\nstable\n'
+                )
+                edited_body = (
+                    prefix
+                    + f'{"#" * parent_level} P\n'
+                    + f'{"#" * child_level} X\nalpha\n'
+                    + f'{"#" * parent_level} Q\n'
+                    + f'{"#" * child_level} Y\nbeta\nedited\n'
+                    + f'{"#" * grandchild_level} Z\nstable\n'
+                )
+                split_note = self.save_note(old_body)
+                split_before = headings_by_title(split_note)
+                self.update_note(split_note, edited_body)
+                split_after = headings_by_title(split_note)
+                for name in wrappers:
+                    self.assertEqual(split_after[name], split_before[name])
+                    assert_live(split_note, split_before[name])
+                self.assertEqual(split_after['X'], split_before['X'])
+                self.assertEqual(split_after['Z'], split_before['Z'])
+                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertNotEqual(split_after['Q'], split_before['P'])
+                self.assertNotEqual(split_after['Y'], split_before['Y'])
+                assert_live(split_note, split_before['X'])
+                assert_live(split_note, split_before['Z'])
+                for key in ('P', 'Y'):
+                    assert_retired_ambiguous(split_note, split_before[key])
+
+                merge_note = self.save_note(edited_body)
+                merge_before = headings_by_title(merge_note)
+                self.update_note(merge_note, old_body)
+                merge_after = headings_by_title(merge_note)
+                for name in wrappers:
+                    self.assertEqual(merge_after[name], merge_before[name])
+                    assert_live(merge_note, merge_before[name])
+                self.assertEqual(merge_after['X'], merge_before['X'])
+                self.assertEqual(merge_after['Z'], merge_before['Z'])
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                self.assertNotEqual(merge_after['P'], merge_before['Q'])
+                self.assertNotEqual(merge_after['Y'], merge_before['Y'])
+                assert_live(merge_note, merge_before['X'])
+                assert_live(merge_note, merge_before['Z'])
+                for key in ('P', 'Q', 'Y'):
+                    assert_retired_ambiguous(merge_note, merge_before[key])
+
+        # P2: incidental common token does not create a prose merge.
+        common_note = self.save_note(
+            '# Plan\nthe cat sleeps\n# Next\nbirds fly\n'
+        )
+        common_before = headings_by_title(common_note)
+        self.update_note(
+            common_note,
+            '# Plan\nfish swim\n# Next\nthe sky clears\n',
+        )
+        common_after = headings_by_title(common_note)
+        self.assertEqual(common_after, common_before)
+        assert_live(common_note, common_before['Plan'])
+        assert_live(common_note, common_before['Next'])
+
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):
         target = self.save_note('# Target One\nalpha\n# Target Two\nbeta\n')
