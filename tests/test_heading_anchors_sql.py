@@ -2586,6 +2586,65 @@ class HeadingAnchorSQL(DatabaseSQLFixture):
                             merge_note, merge_before[key],
                         )
 
+    def test_round11_ordered_fragments_and_bigram_adjacency_api(self):
+        # P1: repeated-word ordered fragment partitions split/merge cleanly.
+        for old_body, split_body in (
+            (
+                '# P\nPhase 1 Phase 2\n',
+                '# P\nPhase 1\n# Q\nPhase 2\n',
+            ),
+            (
+                '# P\nNew York New Jersey\n',
+                '# P\nNew York\n# Q\nNew Jersey\n',
+            ),
+        ):
+            with self.subTest(repeated_fragment=old_body):
+                split_note = self.save_note(old_body)
+                split_before = self.headings_by_title(split_note)
+                self.update_note(split_note, split_body)
+                split_after = self.headings_by_title(split_note)
+                self.assertNotEqual(split_after['P'], split_before['P'])
+                self.assertNotEqual(split_after['Q'], split_before['P'])
+                self.assert_retired_ambiguous(split_note, split_before['P'])
+
+                merge_note = self.save_note(split_body)
+                merge_before = self.headings_by_title(merge_note)
+                self.update_note(merge_note, old_body)
+                merge_after = self.headings_by_title(merge_note)
+                self.assertNotEqual(merge_after['P'], merge_before['P'])
+                self.assertNotEqual(merge_after['P'], merge_before['Q'])
+                self.assert_retired_ambiguous(merge_note, merge_before['P'])
+                self.assert_retired_ambiguous(merge_note, merge_before['Q'])
+
+        # P2: reversed prepositions / break and repeated intensifier stay live.
+        transitions = (
+            (
+                '# Plan\nthe cat sleeps in bed\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\nin spring the sky clears\n',
+            ),
+            (
+                '# Plan\nthe cat sleeps in bed\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\nin spring\nthe sky clears\n',
+            ),
+            (
+                '# Plan\nvery very sleepy\n# Next\nbirds fly\n',
+                '# Plan\nvery windy\n# Next\nbirds fly\n',
+            ),
+        )
+        for old_body, new_body in transitions:
+            for label, first_body, second_body in (
+                ('forward', old_body, new_body),
+                ('reverse', new_body, old_body),
+            ):
+                with self.subTest(direction=label, old=old_body):
+                    note = self.save_note(first_body)
+                    before = self.headings_by_title(note)
+                    self.update_note(note, second_body)
+                    after = self.headings_by_title(note)
+                    self.assertEqual(after, before)
+                    self.assert_live(note, before['Plan'])
+                    self.assert_live(note, before['Next'])
+
     # ---- dual endpoint ACL, hidden counts and grouped backlinks -------
     def test_dual_endpoint_backlinks_hidden_counts_pagination_and_revocation(self):
         target = self.save_note('# Target One\nalpha\n# Target Two\nbeta\n')

@@ -314,7 +314,7 @@ def _normalized_tokens(line: str):
 
 
 def _direct_units(doc: ParsedDocument):
-    """Return distinguishing direct prose lines, tokens and line token sequences.
+    """Return distinguishing direct prose lines, tokens and ordered sequences.
 
     Repeated boilerplate shared by multiple headings is excluded so ownership
     transfer detection only observes actual redistribution. Tokens are
@@ -324,6 +324,7 @@ def _direct_units(doc: ParsedDocument):
     lines_per_heading = []
     tokens_per_heading = []
     line_tokens_per_heading = []
+    bigrams_per_heading = []
     for heading in doc.headings:
         next_start = (
             doc.headings[heading.index + 1].start
@@ -331,20 +332,28 @@ def _direct_units(doc: ParsedDocument):
             else heading.section_end
         )
         direct = doc.source[heading.end:next_start]
-        lines = set()
+        ordered_lines = []
+        seen_lines = set()
         for line in direct.split(b'\n'):
             line = line.rstrip(b'\r \t').lstrip(b' \t')
             if line:
-                lines.add(line.decode('utf-8'))
+                decoded = line.decode('utf-8')
+                if decoded not in seen_lines:
+                    seen_lines.add(decoded)
+                    ordered_lines.append(decoded)
         tokens = set()
         line_tokens = {}
-        for line in lines:
+        bigrams = set()
+        for line in ordered_lines:
             normalized = _normalized_tokens(line)
             line_tokens[line] = normalized
             tokens.update(normalized)
-        lines_per_heading.append(lines)
+            for position in range(len(normalized) - 1):
+                bigrams.add((normalized[position], normalized[position + 1]))
+        lines_per_heading.append(ordered_lines)
         tokens_per_heading.append(tokens)
         line_tokens_per_heading.append(line_tokens)
+        bigrams_per_heading.append(bigrams)
     line_counts = {}
     for lines in lines_per_heading:
         for line in lines:
@@ -353,9 +362,13 @@ def _direct_units(doc: ParsedDocument):
     for tokens in tokens_per_heading:
         for token in tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
+    bigram_counts = {}
+    for bigrams in bigrams_per_heading:
+        for bigram in bigrams:
+            bigram_counts[bigram] = bigram_counts.get(bigram, 0) + 1
     units = []
     for index in range(len(doc.headings)):
-        unique_lines = frozenset(
+        unique_lines = tuple(
             line for line in lines_per_heading[index]
             if line_counts[line] == 1
         )
@@ -367,7 +380,16 @@ def _direct_units(doc: ParsedDocument):
             line: line_tokens_per_heading[index][line]
             for line in unique_lines
         }
-        units.append((unique_lines, unique_tokens, unique_line_tokens))
+        unique_bigrams = frozenset(
+            bigram for bigram in bigrams_per_heading[index]
+            if bigram_counts[bigram] == 1
+        )
+        units.append((
+            unique_lines,
+            unique_tokens,
+            unique_line_tokens,
+            unique_bigrams,
+        ))
     return units
 
 
@@ -698,52 +720,45 @@ def reconcile_lineage(
     prose_src = [set() for _ in range(new_count)]
     new_line_owner = {}
     new_token_owner = {}
+    new_bigram_owner = {}
     for new_index in range(new_count):
-        lines, tokens, _line_tokens = new_units[new_index]
+        lines, tokens, _line_tokens, bigrams = new_units[new_index]
         for line in lines:
             new_line_owner[line] = new_index
         for token in tokens:
             new_token_owner[token] = new_index
+        for bigram in bigrams:
+            new_bigram_owner[bigram] = new_index
     token_matches = {}
+    old_bigram_owner = {}
     for old_index in range(old_count):
-        _lines, tokens, _line_tokens = old_units[old_index]
+        _lines, tokens, _line_tokens, bigrams = old_units[old_index]
         for token in tokens:
             new_index = new_token_owner.get(token)
             if new_index is not None:
                 token_matches[token] = (old_index, new_index)
+        for bigram in bigrams:
+            old_bigram_owner[bigram] = old_index
 
     # (a) Unique exact trimmed line transfer.
     for old_index in range(old_count):
-        lines, _tokens, _line_tokens = old_units[old_index]
+        lines, _tokens, _line_tokens, _bigrams = old_units[old_index]
         for line in lines:
             new_index = new_line_owner.get(line)
             if new_index is not None:
                 prose_dest[old_index].add(new_index)
                 prose_src[new_index].add(old_index)
 
-    # (c) Corroborated multi-token or consecutive-bigram phrase transfer.
-    for old_index in range(old_count):
-        _lines, _tokens, line_tokens = old_units[old_index]
-        for sequence in line_tokens.values():
-            shared_by_dest = {}
-            for token in sequence:
-                match = token_matches.get(token)
-                if match is None or match[0] != old_index:
-                    continue
-                shared_by_dest.setdefault(match[1], set()).add(token)
-            for new_index, shared in shared_by_dest.items():
-                has_bigram = any(
-                    sequence[position] in shared
-                    and sequence[position + 1] in shared
-                    for position in range(len(sequence) - 1)
-                )
-                if len(shared) >= 2 or has_bigram:
-                    prose_dest[old_index].add(new_index)
-                    prose_src[new_index].add(old_index)
+    # (c) Unique consecutive 2-token bigram present in both source and dest.
+    for bigram, old_index in old_bigram_owner.items():
+        new_index = new_bigram_owner.get(bigram)
+        if new_index is not None:
+            prose_dest[old_index].add(new_index)
+            prose_src[new_index].add(old_index)
 
     # (b) Complete substantive-token line partition and symmetric union.
     for old_index in range(old_count):
-        _lines, _tokens, line_tokens = old_units[old_index]
+        _lines, _tokens, line_tokens, _bigrams = old_units[old_index]
         for sequence in line_tokens.values():
             substantive = [
                 token for token in sequence
@@ -765,7 +780,7 @@ def reconcile_lineage(
                 prose_dest[old_index].add(new_index)
                 prose_src[new_index].add(old_index)
     for new_index in range(new_count):
-        _lines, _tokens, line_tokens = new_units[new_index]
+        _lines, _tokens, line_tokens, _bigrams = new_units[new_index]
         for sequence in line_tokens.values():
             substantive = [
                 token for token in sequence
@@ -786,6 +801,109 @@ def reconcile_lineage(
             for old_index in owners:
                 prose_dest[old_index].add(new_index)
                 prose_src[new_index].add(old_index)
+
+    # Ordered unique-fragment partition/union allowing repeated words.
+    def fragment_index(units):
+        occurrences = {}
+        for owner_index in range(len(units)):
+            _lines, _tokens, line_tokens, _bigrams = units[owner_index]
+            for line_order, sequence in enumerate(line_tokens.values()):
+                substantive = tuple(
+                    token for token in sequence
+                    if token not in _TINY_CONNECTIVES
+                )
+                if not substantive:
+                    continue
+                occurrences.setdefault(substantive, []).append(
+                    (owner_index, (owner_index, line_order))
+                )
+        by_first = {}
+        for token_sequence, entries in occurrences.items():
+            if len(entries) != 1:
+                continue
+            owner_index, order = entries[0]
+            by_first.setdefault(token_sequence[0], []).append(
+                (token_sequence, owner_index, order)
+            )
+        return by_first
+
+    def ordered_partition_owners(sequence, by_first):
+        if len(sequence) < 2:
+            return None
+        stack = [(0, (-1, -1), frozenset(), 0)]
+        solution = None
+        while stack:
+            position, last_order, owners, used = stack.pop()
+            if position == len(sequence):
+                if used >= 2 and len(owners) >= 2:
+                    if solution is not None:
+                        return None
+                    solution = owners
+                continue
+            for token_sequence, owner_index, order in by_first.get(
+                sequence[position], (),
+            ):
+                if order <= last_order:
+                    continue
+                end = position + len(token_sequence)
+                if sequence[position:end] != token_sequence:
+                    continue
+                stack.append((
+                    end,
+                    order,
+                    owners | {owner_index},
+                    used + 1,
+                ))
+        return solution
+
+    old_has_long = any(
+        len(sequence) >= 2
+        for _lines, _tokens, line_tokens, _bigrams in old_units
+        for sequence in line_tokens.values()
+    )
+    new_has_long = any(
+        len(sequence) >= 2
+        for _lines, _tokens, line_tokens, _bigrams in new_units
+        for sequence in line_tokens.values()
+    )
+    old_fragments = fragment_index(old_units) if new_has_long else {}
+    new_fragments = fragment_index(new_units) if old_has_long else {}
+    if new_fragments:
+        for old_index in range(old_count):
+            _lines, _tokens, line_tokens, _bigrams = old_units[old_index]
+            for sequence in line_tokens.values():
+                if len(sequence) < 2:
+                    continue
+                substantive = tuple(
+                    token for token in sequence
+                    if token not in _TINY_CONNECTIVES
+                )
+                owners = ordered_partition_owners(
+                    substantive, new_fragments,
+                )
+                if owners is None:
+                    continue
+                for new_index in owners:
+                    prose_dest[old_index].add(new_index)
+                    prose_src[new_index].add(old_index)
+    if old_fragments:
+        for new_index in range(new_count):
+            _lines, _tokens, line_tokens, _bigrams = new_units[new_index]
+            for sequence in line_tokens.values():
+                if len(sequence) < 2:
+                    continue
+                substantive = tuple(
+                    token for token in sequence
+                    if token not in _TINY_CONNECTIVES
+                )
+                owners = ordered_partition_owners(
+                    substantive, old_fragments,
+                )
+                if owners is None:
+                    continue
+                for old_index in owners:
+                    prose_dest[old_index].add(new_index)
+                    prose_src[new_index].add(old_index)
     child_edges = set(matches.items())
     for digest, old_group in old_section_groups.items():
         new_group = new_section_groups.get(digest)

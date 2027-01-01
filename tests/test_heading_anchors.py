@@ -1399,6 +1399,14 @@ class HeadingLineageTests(unittest.TestCase):
                 '# P\nX\n# Q\nY\n',
             ),
             (
+                '# P\nPhase 1 Phase 2\n',
+                '# P\nPhase 1\n# Q\nPhase 2\n',
+            ),
+            (
+                '# P\nNew York New Jersey\n',
+                '# P\nNew York\n# Q\nNew Jersey\n',
+            ),
+            (
                 '# P\n빨간 단풍\n',
                 '# P\n빨간 edited\n# Q\n단풍 notes\n',
             ),
@@ -1627,6 +1635,65 @@ class HeadingLineageTests(unittest.TestCase):
                             ('id-Y', 'ambiguous'),
                         },
                     )
+
+    def test_reordered_prepositions_and_repeated_intensifiers_do_not_transfer(self):
+        cases = (
+            (
+                '# Plan\nthe cat sleeps in bed\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\nin spring the sky clears\n',
+            ),
+            (
+                '# Plan\nthe cat sleeps in bed\n# Next\nbirds fly\n',
+                '# Plan\nfish swim\n# Next\nin spring\nthe sky clears\n',
+            ),
+            (
+                '# Plan\nvery very sleepy\n# Next\nbirds fly\n',
+                '# Plan\nvery windy\n# Next\nbirds fly\n',
+            ),
+        )
+        for old_text, new_text in cases:
+            for direction, first, second in (
+                ('forward', old_text, new_text),
+                ('reverse', new_text, old_text),
+            ):
+                with self.subTest(direction=direction, old=old_text):
+                    old_doc = parse_headings(first)
+                    new_doc = parse_headings(second)
+                    decision = reconcile_lineage(
+                        old_doc,
+                        anchors_for(old_doc, ['plan', 'next']),
+                        new_doc,
+                    )
+                    self.assertEqual(
+                        [m.anchor_id for m in decision.new_headings],
+                        ['plan', 'next'],
+                    )
+                    self.assertEqual(decision.retired, ())
+
+    def test_distinct_word_split_scales_linearly(self):
+        import time
+
+        word_count = 200
+        words = [f'w{index}' for index in range(word_count)]
+        old_doc = parse_headings('# P\n' + ' '.join(words) + '\n')
+        split_parts = [f'# P\n{words[0]}\n']
+        for index in range(1, word_count):
+            split_parts.append(f'# Q{index}\n{words[index]}\n')
+        new_doc = parse_headings(''.join(split_parts))
+        started = time.perf_counter()
+        decision = reconcile_lineage(
+            old_doc, anchors_for(old_doc, ['p']), new_doc,
+        )
+        elapsed = time.perf_counter() - started
+        self.assertLess(elapsed, 0.10)
+        self.assertEqual(
+            [(r.anchor_id, r.state, r.reason) for r in decision.retired],
+            [('p', 'ambiguous', 'split')],
+        )
+        self.assertEqual(len(decision.new_headings), word_count)
+        self.assertTrue(
+            all(match.anchor_id is None for match in decision.new_headings)
+        )
 
     def test_shared_boilerplate_does_not_trigger_false_transfer(self):
         old = parse_headings('# A\ncommon\none\n# B\ncommon\ntwo\n')
