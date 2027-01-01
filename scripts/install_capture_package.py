@@ -1144,6 +1144,55 @@ def _restore_file(home, path, raw, mode, cleanup_errors):
         raise
 
 
+def _remove_owned_index(path, intent, rollback_errors):
+    if not isinstance(intent, dict) or not intent.get('created'):
+        return False
+    expected_inode = intent.get('inode')
+    expected_device = intent.get('dev')
+    for attempt in range(3):
+        try:
+            info = os.lstat(path)
+        except FileNotFoundError:
+            if rollback_errors is not None:
+                _clear_cleanup_errors(rollback_errors, path)
+            return True
+        except KeyboardInterrupt:
+            continue
+        except BaseException as error:
+            if rollback_errors is not None:
+                _record_cleanup_error(rollback_errors, path, error)
+            return False
+        if (
+            expected_inode is None
+            or expected_inode != info.st_ino
+            or (expected_device is not None and expected_device != info.st_dev)
+            or stat.S_ISLNK(info.st_mode)
+            or not stat.S_ISREG(info.st_mode)
+        ):
+            if rollback_errors is not None:
+                reason = 'unverified index identity' if expected_inode is None else 'unexpected residual file'
+                _record_cleanup_error(rollback_errors, path, reason)
+            return False
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            if rollback_errors is not None:
+                _clear_cleanup_errors(rollback_errors, path)
+            return True
+        except KeyboardInterrupt:
+            continue
+        except BaseException as error:
+            if rollback_errors is not None:
+                _record_cleanup_error(rollback_errors, path, error)
+            return False
+        if rollback_errors is not None:
+            _clear_cleanup_errors(rollback_errors, path)
+        return True
+    if rollback_errors is not None:
+        _record_cleanup_error(rollback_errors, path, KeyboardInterrupt)
+    return False
+
+
 def _create_empty_index_exclusive(home, path, created_dirs=None, cleanup_errors=None, intent=None):
     _ensure_private_dirs(home, path.parent, created_dirs)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
@@ -1151,32 +1200,38 @@ def _create_empty_index_exclusive(home, path, created_dirs=None, cleanup_errors=
         descriptor = os.open(path, flags, 0o600)
     except FileExistsError as error:
         raise IndexConflictError('duplicate-key index appeared during apply; refusing to overwrite', 3) from error
-    if intent is not None:
-        intent['created'] = True
-        try:
-            intent['inode'] = os.fstat(descriptor).st_ino
-        except OSError:
-            intent['inode'] = None
+    tracked = intent if intent is not None else {
+        'action': 'create_index',
+        'path': path,
+        'created': False,
+        'inode': None,
+        'dev': None,
+    }
+    failure = None
     try:
+        tracked['created'] = True
         try:
-            os.fchmod(descriptor, 0o600)
+            info = os.fstat(descriptor)
         except BaseException:
-            try:
-                os.close(descriptor)
-            except BaseException:
-                pass
+            tracked['inode'] = None
+            tracked['dev'] = None
             raise
-        os.close(descriptor)
-    except BaseException:
+        tracked['inode'] = info.st_ino
+        tracked['dev'] = info.st_dev
+        os.fchmod(descriptor, 0o600)
+    except BaseException as error:
+        failure = error
+    finally:
         try:
-            os.unlink(path)
-        except FileNotFoundError:
-            if cleanup_errors is not None:
-                _clear_cleanup_errors(cleanup_errors, path)
-        except BaseException as cleanup_error:
-            if cleanup_errors is not None:
-                _record_cleanup_error(cleanup_errors, path, cleanup_error)
-        raise
+            os.close(descriptor)
+        except BaseException as close_error:
+            if failure is None:
+                failure = close_error
+            elif cleanup_errors is not None:
+                _record_cleanup_error(cleanup_errors, path, close_error)
+    if failure is not None:
+        _remove_owned_index(path, tracked, cleanup_errors)
+        raise failure
 
 
 def _parent_writable(path):
@@ -1205,17 +1260,11 @@ def _current_file_state(path):
 
 
 def _undo_journal_entry(home, entry, rollback_errors):
-    if not isinstance(entry, dict):
-        action, path, snapshot, expected = entry
-        if action == 'create_file':
-            if expected == b'':
-                entry = {'action': 'create_index', 'path': path, 'created': False, 'inode': None}
-            else:
-                entry = {'action': 'create_file', 'path': path, 'expected': expected}
-        else:
-            entry = {'action': action, 'path': path, 'snapshot': snapshot}
     action = entry['action']
     path = entry['path']
+    if action == 'create_index':
+        _remove_owned_index(path, entry, rollback_errors)
+        return
     for attempt in range(3):
         try:
             if action == 'create_file':
@@ -1229,21 +1278,6 @@ def _undo_journal_entry(home, entry, rollback_errors):
                     _clear_cleanup_errors(rollback_errors, path)
                     return
                 _record_cleanup_error(rollback_errors, path, 'unexpected residual file')
-                return
-            if action == 'create_index':
-                if not entry.get('created'):
-                    return
-                try:
-                    info = os.lstat(path)
-                except FileNotFoundError:
-                    _clear_cleanup_errors(rollback_errors, path)
-                    return
-                inode = entry.get('inode')
-                if not stat.S_ISREG(info.st_mode) or (inode is not None and info.st_ino != inode):
-                    _record_cleanup_error(rollback_errors, path, 'unexpected residual file')
-                    return
-                os.unlink(path)
-                _clear_cleanup_errors(rollback_errors, path)
                 return
             snapshot = entry['snapshot']
             exists, raw, mode = _current_file_state(path)
@@ -1348,7 +1382,13 @@ def apply_changes(home, client, changes):
                 path = _safe_target(home, change['_relative'])
                 if action == 'create':
                     if change['kind'] == 'index':
-                        intent = {'action': 'create_index', 'path': path, 'created': False, 'inode': None}
+                        intent = {
+                            'action': 'create_index',
+                            'path': path,
+                            'created': False,
+                            'inode': None,
+                            'dev': None,
+                        }
                         journal.append(intent)
                         _create_empty_index_exclusive(home, path, created_dirs, rollback_errors, intent)
                     else:

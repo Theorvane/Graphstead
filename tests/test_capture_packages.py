@@ -480,6 +480,12 @@ class CapturePackageInstallerTests(unittest.TestCase):
     def assert_mode_600(self, path):
         self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, path)
 
+    def open_fd_count(self):
+        for candidate in ('/dev/fd', '/proc/self/fd'):
+            if os.path.isdir(candidate):
+                return len(os.listdir(candidate))
+        return None
+
     def test_dry_run_is_default_and_makes_zero_filesystem_writes(self):
         for client in self.CLIENTS:
             with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
@@ -2072,6 +2078,142 @@ class CapturePackageInstallerTests(unittest.TestCase):
 
                     code, output, errors = self.run_installer(install_args)
                     self.assertEqual(code, 0, errors)
+
+    def test_mismatched_recorded_index_identity_is_preserved_on_all_cleanup_paths(self):
+        real_fstat = os.fstat
+
+        def mismatched_fstat(descriptor):
+            info = real_fstat(descriptor)
+            return type('MismatchedStat', (), {
+                'st_ino': info.st_ino + 1,
+                'st_dev': info.st_dev,
+            })()
+
+        for case in ('chmod failure', 'close failure'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                index = home / '.graphstead' / 'capture-keys.txt'
+                index.parent.mkdir(parents=True)
+                errors = []
+                intent = {
+                    'action': 'create_index',
+                    'path': index,
+                    'created': False,
+                    'inode': None,
+                    'dev': None,
+                }
+                journal = [intent]
+                real_close = os.close
+
+                def close_then_raise(descriptor):
+                    real_close(descriptor)
+                    raise OSError('synthetic close failure')
+
+                if case == 'chmod failure':
+                    with patch.object(self.installer.os, 'fstat', side_effect=mismatched_fstat), \
+                            patch.object(
+                                self.installer.os, 'fchmod',
+                                side_effect=PermissionError('synthetic chmod failure'),
+                            ):
+                        with self.assertRaises(PermissionError):
+                            self.installer._create_empty_index_exclusive(
+                                home, index, [], errors, intent,
+                            )
+                else:
+                    with patch.object(self.installer.os, 'fstat', side_effect=mismatched_fstat), \
+                            patch.object(self.installer.os, 'close', side_effect=close_then_raise):
+                        with self.assertRaises(OSError):
+                            self.installer._create_empty_index_exclusive(
+                                home, index, [], errors, intent,
+                            )
+                self.assertTrue(index.exists())
+                self.assertTrue(any(str(index) in entry for entry in errors))
+                rollback_errors = []
+                self.installer._rollback_transaction(home, journal, {}, [], rollback_errors)
+                self.assertTrue(index.exists())
+                self.assertTrue(any(str(index) in entry for entry in rollback_errors))
+
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = home / '.graphstead' / 'capture-keys.txt'
+            index.parent.mkdir(parents=True)
+            index.write_bytes(b'')
+            info = os.stat(index)
+            intent = {
+                'action': 'create_index',
+                'path': index,
+                'created': True,
+                'inode': info.st_ino + 1,
+                'dev': info.st_dev,
+            }
+            rollback_errors = []
+            self.installer._rollback_transaction(home, [intent], {}, [], rollback_errors)
+            self.assertTrue(index.exists())
+            self.assertTrue(any(str(index) in entry for entry in rollback_errors))
+
+    def test_unavailable_index_identity_is_preserved_and_reported(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            index = home / '.graphstead' / 'capture-keys.txt'
+            index.parent.mkdir(parents=True)
+            errors = []
+            intent = {
+                'action': 'create_index',
+                'path': index,
+                'created': False,
+                'inode': None,
+                'dev': None,
+            }
+            journal = [intent]
+            real_unlink = os.unlink
+            unlink_state = {'done': False}
+
+            def fail_first_unlink(path):
+                if not unlink_state['done']:
+                    unlink_state['done'] = True
+                    raise PermissionError('transient unlink failure')
+                return real_unlink(path)
+
+            with patch.object(
+                self.installer.os, 'fstat',
+                side_effect=OSError('synthetic fstat failure'),
+            ), patch.object(self.installer.os, 'unlink', side_effect=fail_first_unlink):
+                with self.assertRaises(OSError):
+                    self.installer._create_empty_index_exclusive(home, index, [], errors, intent)
+            self.assertTrue(index.exists())
+            self.assertFalse(unlink_state['done'])
+            self.assertTrue(any(str(index) in entry for entry in errors))
+            rollback_errors = []
+            self.installer._rollback_transaction(home, journal, {}, [], rollback_errors)
+            self.assertTrue(index.exists())
+            self.assertTrue(any(str(index) in entry for entry in rollback_errors))
+
+    def test_keyboard_interrupt_at_fstat_closes_descriptor_on_all_clients(self):
+        for client in self.CLIENTS:
+            with self.subTest(client=client), tempfile.TemporaryDirectory() as directory:
+                home = Path(directory)
+                before_fds = self.open_fd_count()
+
+                def interrupt_fstat(descriptor):
+                    raise KeyboardInterrupt()
+
+                install_args = [
+                    '--client', client, '--target-home', str(home), '--base-url', self.BASE_URL,
+                    '--apply', '--json',
+                ]
+                with patch.object(self.installer.os, 'fstat', side_effect=interrupt_fstat):
+                    code, output, errors = self.run_installer(install_args)
+                after_fds = self.open_fd_count()
+                self.assertEqual(code, 130)
+                data = json.loads(output)
+                self.assertFalse(data['ok'])
+                self.assertIs(data['rollback_complete'], False)
+                self.assertTrue(any('capture-keys.txt' in entry for entry in data['rollback_errors']))
+                self.assertIn('rollback incomplete', data['error'])
+                self.assertNotIn('rollback complete', data['error'])
+                self.assertNotIn('Traceback', output + errors)
+                if before_fds is not None and after_fds is not None:
+                    self.assertEqual(after_fds, before_fds)
 
     def test_root_alias_exception_is_narrow_and_documented(self):
         self.assertFalse(self.installer._is_allowed_root_alias(Path('/not-an-os-alias')))
