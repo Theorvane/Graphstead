@@ -2814,57 +2814,18 @@ export function MeetingRecording({
     return preview.target_note_id !== null || preview.expected_note_revision !== null;
   }
 
-  function supportingReadLoss(err: unknown): {
-    loss: "access" | "missing" | "expired";
-    code: string;
-    messageKey: string;
-  } | null {
-    const status = apiStatus(err);
-    const detail = apiDetail(err);
-    if (status === 403) {
-      return {
-        loss: "access",
-        code: detail === "adoption_access_denied" ? detail : "adoption_access_denied",
-        messageKey: "meeting.adoptAccessDenied",
-      };
-    }
-    if (status === 404) {
-      if (detail.startsWith("Note not found")) {
-        return {
-          loss: "missing",
-          code: "note_unavailable",
-          messageKey: "meeting.noteUnavailable",
-        };
-      }
-      return {
-        loss: "missing",
-        code: "meeting_not_found",
-        messageKey: "meeting.notFound",
-      };
-    }
-    if (status === 410) {
-      return {
-        loss: "expired",
-        code: detail === "meeting_draft_expired" ? detail : "meeting_expired",
-        messageKey: "meeting.adoptExpired",
-      };
-    }
-    return null;
-  }
-
-  async function refreshRecordingForAdoption(gen: number): Promise<"ok" | "lost"> {
+  async function refreshRecordingForAdoption(gen: number): Promise<void> {
     const id = meetingIdRef.current;
-    if (!id) return "ok";
+    if (!id) return;
     try {
       const raw = await api<MeetingStatus | null>(`/meetings/${encodeURIComponent(id)}`);
       if (gen !== generationRef.current || !mountedRef.current || meetingIdRef.current !== id) {
-        return "ok";
+        return;
       }
       const fresh = scopedStatus(raw, id);
-      if (!fresh) return "ok";
+      if (!fresh) return;
       capturedBytesRef.current = Math.max(capturedBytesRef.current, fresh.total_bytes);
       applyServerStatus(fresh, gen);
-      return "ok";
     } catch (err) {
       if (
         gen !== generationRef.current ||
@@ -2872,15 +2833,30 @@ export function MeetingRecording({
         meetingIdRef.current !== id ||
         isAbortError(err)
       ) {
-        return "ok";
+        return;
       }
-      const loss = supportingReadLoss(err);
-      if (!loss) return "ok";
-      clearAdoptionPreview();
-      clearMeetingAfterAdoptionLoss(loss.loss);
-      setAdoptionError(t(loss.messageKey as never));
-      setAdoptionErrorCode(loss.code);
-      return "lost";
+      const status = apiStatus(err);
+      if (status === 403) {
+        clearAdoptionPreview();
+        clearMeetingAfterAdoptionLoss("access");
+        setAdoptionError(t("meeting.adoptAccessDenied"));
+        setAdoptionErrorCode("adoption_access_denied");
+        return;
+      }
+      if (status === 404) {
+        clearAdoptionPreview();
+        clearMeetingAfterAdoptionLoss("missing");
+        setAdoptionError(t("meeting.notFound"));
+        setAdoptionErrorCode("meeting_not_found");
+        return;
+      }
+      if (status === 410) {
+        const detail = apiDetail(err);
+        clearAdoptionPreview();
+        clearMeetingAfterAdoptionLoss("expired");
+        setAdoptionError(t("meeting.adoptExpired"));
+        setAdoptionErrorCode(detail === "meeting_draft_expired" ? detail : "meeting_expired");
+      }
     }
   }
 
@@ -3256,21 +3232,13 @@ export function MeetingRecording({
         const loss = refreshResult.slice("loss-".length) as "access" | "missing" | "expired";
         clearAdoptionPreview();
         clearMeetingAfterAdoptionLoss(loss, raw);
-        setAdoptionError(
-          t(
-            (loss === "access"
-              ? "meeting.adoptAccessDenied"
-              : loss === "missing"
-                ? "meeting.notFound"
-                : "meeting.adoptExpired") as never,
-          ),
-        );
+        setAdoptionError(t("meeting.adoptNoteReloadFailed"));
         setAdoptionErrorCode(
           loss === "access"
-            ? "adoption_access_denied"
+            ? "note_reload_forbidden"
             : loss === "missing"
-              ? "meeting_not_found"
-              : "meeting_expired",
+              ? "note_reload_not_found"
+              : "note_reload_gone",
         );
         return;
       }
@@ -3694,7 +3662,9 @@ export function MeetingRecording({
               )}
             </p>
           ) : null}
-          <p className="meeting-hint">{t("meeting.adoptRecoveryRequired")}</p>
+          {adoptionResult ? null : (
+            <p className="meeting-hint">{t("meeting.adoptRecoveryRequired")}</p>
+          )}
           <div className="meeting-actions">
             <button type="button" className="btn line" data-meeting-adopt-append="true" disabled>
               {t("meeting.appendToNote")}
