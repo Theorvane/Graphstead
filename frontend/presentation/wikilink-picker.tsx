@@ -8,11 +8,15 @@ export function WikiLinkPickerPanel({
   currentId,
   onSelect,
   onClose,
+  aboveInput,
+  closeOnSelect = true,
 }: {
   notes: NoteSummary[];
   currentId?: string | null;
   onSelect: (target: NoteSummary) => void;
   onClose: () => void;
+  aboveInput?: React.ReactNode;
+  closeOnSelect?: boolean;
 }) {
   const { t } = useTranslation();
   const [query, setQuery] = useState("");
@@ -38,6 +42,7 @@ export function WikiLinkPickerPanel({
           <span aria-hidden="true" dangerouslySetInnerHTML={{ __html: window.icon("x") }} />
         </button>
       </header>
+      {aboveInput}
       <input
         className="field"
         type="search"
@@ -54,7 +59,7 @@ export function WikiLinkPickerPanel({
               className="move-target"
               onClick={() => {
                 onSelect(n);
-                onClose();
+                if (closeOnSelect) onClose();
               }}
             >
               {n.icon ? (

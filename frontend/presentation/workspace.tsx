@@ -57,6 +57,7 @@ import type {
   DerivedArtifact,
   EditorDocument,
   Graph,
+  HeadingAnchorResult,
   InstalledPlugin,
   JevPolicy,
   MeetingAdoptionCommitResult,
@@ -93,6 +94,9 @@ import {
   editorSourceBlocks,
 } from "./continuous-blocks";
 import { resetNoteScroll } from "./note-scroll";
+import { SectionBacklinksPanel } from "./section-links";
+import { sectionLinksCopy, sectionLinksText } from "./section-links-copy";
+import { isSectionAnchorId, utf8ByteOffsetToStringOffset } from "../domain/section-links";
 import { SidebarResize } from "./sidebar-resize";
 import { SharePanel } from "./share-modal";
 import { PublicShareView } from "./public-share-view";
@@ -724,7 +728,22 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         localStorage.getItem("wiki-theme") ||
         (matchMedia("(prefers-color-scheme:dark)").matches ? "dark" : "light"),
     ),
-    [headingState, setHeadingView] = useState<HeadingViewState>(() => emptyHeadingViewState());
+    [headingState, setHeadingView] = useState<HeadingViewState>(() => emptyHeadingViewState()),
+    [sectionJumpRequest, setSectionJumpRequest] = useState<{
+      noteId: string;
+      anchorId: string;
+      epoch: number;
+      attempt: number;
+    } | null>(null),
+    [sectionJumpTarget, setSectionJumpTarget] = useState<{
+      noteId: string;
+      epoch: number;
+      anchorId: string;
+      start: number;
+      end: number;
+      sectionEnd: number;
+      title: string;
+    } | null>(null);
   const state = useRef<{
       note: EditorDocument | null;
       raw: string;
@@ -770,6 +789,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     shareOpenRef = useRef(false),
     composingRef = useRef(false),
     jump = useRef<string | null>(null),
+    sectionJumpSeq = useRef(0),
     headingOutlineRef = useRef<readonly HeadingEntry[]>([]),
     headingFocusRef = useRef<HeadingViewState["focus"]>(null),
     headingEnterFocusRef = useRef<(headingId: string) => void>(() => {}),
@@ -1199,6 +1219,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setNotesRefreshError(null);
     setClearEpochNum((n) => n + 1);
     pendingToc.current = null;
+    sectionJumpSeq.current += 1;
+    setSectionJumpRequest(null);
+    setSectionJumpTarget(null);
     setMode("block");
     setSearchOpen(false);
     headingPrevRef.current = { key: "", outline: [] };
@@ -2744,6 +2767,138 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     };
   }, [mode, note, raw]);
   useEffect(() => {
+    const request = sectionJumpRequest;
+    if (!request || !note || note.id !== request.noteId) return;
+    const ctrl = new AbortController();
+    let disposed = false;
+    const copy = sectionLinksCopy(currentLanguage());
+    void (async () => {
+      try {
+        const result = await api<HeadingAnchorResult>(
+          `/notes/${encodeURIComponent(request.noteId)}/headings/${encodeURIComponent(request.anchorId)}`,
+          { signal: ctrl.signal },
+        );
+        if (
+          disposed ||
+          ctrl.signal.aborted ||
+          request.epoch !== contextEpoch.current ||
+          state.current.note?.id !== request.noteId
+        )
+          return;
+        if ("status" in result) {
+          if (request.attempt !== sectionJumpSeq.current) return;
+          notify(copy.pendingHeading, {
+            label: copy.retry,
+            run: () => {
+              sectionJumpSeq.current += 1;
+              setSectionJumpRequest({
+                ...request,
+                attempt: sectionJumpSeq.current,
+              });
+            },
+          });
+          return;
+        }
+        if (result.state !== "live") {
+          notify(copy.retiredTarget);
+          return;
+        }
+        if (state.current.note?.rev !== result.rev) {
+          notify(copy.conflict);
+          return;
+        }
+        setSectionJumpTarget({
+          noteId: request.noteId,
+          epoch: request.epoch,
+          anchorId: result.anchor_id,
+          start: result.start,
+          end: result.end,
+          sectionEnd: result.section_end,
+          title: result.title,
+        });
+        setSectionJumpRequest(null);
+      } catch (error) {
+        if (disposed || ctrl.signal.aborted) return;
+        const status =
+          error && typeof error === "object" && "status" in error
+            ? Number((error as { status?: unknown }).status)
+            : 0;
+        if (status === 401 || status === 403 || status === 404) return;
+        if (status === 410) {
+          notify(copy.retiredTarget);
+          return;
+        }
+        if (request.attempt === sectionJumpSeq.current) notify(copy.unavailable);
+      }
+    })();
+    return () => {
+      disposed = true;
+      ctrl.abort();
+    };
+  }, [api, sectionJumpRequest, note?.id, note?.rev]);
+  useEffect(() => {
+    const target = sectionJumpTarget;
+    if (!target || !note) return;
+    if (target.noteId !== note.id || target.epoch !== contextEpoch.current) {
+      setSectionJumpTarget(null);
+      return;
+    }
+    const startOffset = utf8ByteOffsetToStringOffset(raw, target.start);
+    const endOffset = utf8ByteOffsetToStringOffset(raw, target.end);
+    const entry =
+      headingOutline.find((item) => item.startOffset === startOffset) ??
+      headingOutline.find(
+        (item) => startOffset >= item.startOffset && startOffset < item.bodyStartOffset,
+      );
+    const revealChanged = revealHeadingTarget(
+      entry?.lineStart,
+      entry?.bodyStartOffset ?? startOffset,
+    );
+    const epoch = contextEpoch.current;
+    const id = note.id;
+    let cancelled = false;
+    let nestedFrame = 0;
+    const run = () => {
+      if (
+        epoch !== contextEpoch.current ||
+        id !== state.current.note?.id ||
+        document.querySelector('[role="dialog"][data-state="open"]')
+      )
+        return;
+      if (mode === "source") {
+        const active = document.activeElement;
+        if (active !== document.body && active !== document.getElementById("main")) return;
+        if (source.current) {
+          const start = raw.slice(0, startOffset).replace(/\r\n?/g, "\n").length;
+          const end = raw.slice(0, endOffset).replace(/\r\n?/g, "\n").length;
+          source.current.focus();
+          source.current.setSelectionRange(start, end);
+          setSectionJumpTarget(null);
+        }
+      } else if (scrollToHeadingInBlocks(raw, startOffset)) setSectionJumpTarget(null);
+    };
+    const retry = window.setTimeout(() => {
+      if (!cancelled) run();
+    }, 160);
+    const frame = requestAnimationFrame(() => {
+      if (cancelled) return;
+      if (revealChanged && mode !== "source") {
+        nestedFrame = requestAnimationFrame(() => {
+          if (cancelled) return;
+          nestedFrame = requestAnimationFrame(() => {
+            if (!cancelled) run();
+          });
+        });
+      } else run();
+    });
+    return () => {
+      cancelled = true;
+      cancelAnimationFrame(frame);
+      clearTimeout(retry);
+      if (nestedFrame) cancelAnimationFrame(nestedFrame);
+    };
+  }, [mode, note, raw, sectionJumpTarget]);
+  useEffect(() => {
     api("/setup/status")
       .then((s) => {
         setSetupEnabled(s.enabled);
@@ -2864,6 +3019,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       return false;
     const epoch = ++contextEpoch.current;
     beginVoiceNavigation(epoch);
+    sectionJumpSeq.current += 1;
+    setSectionJumpRequest(null);
+    setSectionJumpTarget(null);
     try {
       const [n, g, b, a] = await Promise.all([
         api<Note>("/notes/" + id),
@@ -2922,7 +3080,15 @@ export function App({ createClient }: { createClient: ClientFactory }) {
       setSheet(false);
       if (revision && n.rev !== revision) notify(t("toasts.openedLatestAfterReindex"));
       if (anchor) {
-        jump.current = anchor;
+        if (isSectionAnchorId(anchor)) {
+          jump.current = null;
+          setSectionJumpRequest({
+            noteId: n.id,
+            anchorId: anchor,
+            epoch,
+            attempt: ++sectionJumpSeq.current,
+          });
+        } else jump.current = anchor;
       } else
         requestAnimationFrame(() => {
           const main = document.getElementById("main"),
@@ -3087,6 +3253,9 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     setPageCoverResolved(null);
     invalidateVoiceSession();
     clearVoiceNavigationPending();
+    sectionJumpSeq.current += 1;
+    setSectionJumpRequest(null);
+    setSectionJumpTarget(null);
     setNote({ id: null, parent_id: parentId, title, rev: 0, indexed: 0 });
     headingPrevRef.current = { key: "", outline: [] };
     setHeadingView(emptyHeadingViewState());
@@ -4199,6 +4368,31 @@ export function App({ createClient }: { createClient: ClientFactory }) {
         )
       : Boolean(note) && canEditWorkspace);
   canEditNoteRef.current = canEditNote;
+  const sectionCopy = sectionLinksCopy(lang);
+  const sectionLinkSource =
+    note?.id && note.rev > 0 && canEditNote
+      ? {
+          noteId: note.id,
+          rev: note.rev,
+          canCreate: true,
+          onCreated: () => notify(sectionCopy.created),
+          onNotify: notify,
+        }
+      : undefined;
+  const sectionBacklinksNoteId =
+    note?.id && (!note.workspace_id || note.workspace_id === workspaceId) ? note.id : null;
+  async function copySectionHeadingLink(noteId: string, anchorId: string) {
+    const params = new URLSearchParams();
+    if (workspaceIdRef.current) params.set("workspace", workspaceIdRef.current);
+    params.set("note", noteId);
+    params.set("anchor", anchorId);
+    try {
+      await navigator.clipboard.writeText(`${window.location.origin}/?${params.toString()}`);
+      notify(sectionCopy.headingLinkCopied);
+    } catch {
+      notify(sectionCopy.unavailable);
+    }
+  }
   const canReadNote =
     Boolean(csrf) &&
     (note?.id
@@ -6675,6 +6869,29 @@ export function App({ createClient }: { createClient: ClientFactory }) {
               ))}
               {!backlinks.length && <p className="none">{t("context.noBacklinks")}</p>}
             </KnowledgeSection>
+            <SectionBacklinksPanel
+              api={api}
+              noteId={sectionBacklinksNoteId}
+              noteRev={note?.rev ?? null}
+              workspaceKey={`${workspaceId ?? ""}|${user?.id ?? ""}|${clearEpochNum}`}
+              canRepair={canEditWorkspace}
+              onOpenNote={(id) => void safe(() => openInspectedNote(id))()}
+              onCopyHeadingLink={(anchorId) => {
+                if (sectionBacklinksNoteId)
+                  void safe(() => copySectionHeadingLink(sectionBacklinksNoteId, anchorId))();
+              }}
+              onResolveAnchor={(anchorId) => {
+                if (!sectionBacklinksNoteId) return;
+                setSectionJumpTarget(null);
+                setSectionJumpRequest({
+                  noteId: sectionBacklinksNoteId,
+                  anchorId,
+                  epoch: contextEpoch.current,
+                  attempt: ++sectionJumpSeq.current,
+                });
+              }}
+              onNotify={notify}
+            />
 
             {pluginUnlinkedMentions && note?.id && (
               <>
@@ -8181,6 +8398,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         headingFolded={headingFoldSet}
                         headingFocus={headingFocus}
                         onToggleHeadingFold={toggleHeadingFold}
+                        sectionLinkSource={sectionLinkSource}
                       />
                     ) : (
                       <RowBlocks
@@ -8192,6 +8410,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         readOnly={!canEditNote}
                         notes={notes}
                         onSection={setSection}
+                        sectionLinkSource={sectionLinkSource}
                       />
                     )}
                     <SubpageStrip

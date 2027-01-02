@@ -681,6 +681,442 @@ export interface AgentModelList {
   }[];
 }
 /** Per-request model choice; explicit engine keeps UI and server in sync. */
+export type HeadingAnchorState = "live" | "deleted" | "ambiguous";
+export type HeadingAnchorRetiredState = "deleted" | "ambiguous";
+export type SectionLinkLabelMode = "live" | "static";
+export interface HeadingAnchorInfo {
+  anchor_id: string;
+  title: string;
+  level: number;
+  start: number;
+  end: number;
+  section_end: number;
+  parent_anchor_id: string | null;
+  state: "live";
+}
+export interface HeadingAnchorList {
+  note_id: string;
+  rev: number;
+  parser_version: string;
+  headings: HeadingAnchorInfo[];
+}
+export interface HeadingAnchorLive extends HeadingAnchorInfo {
+  note_id: string;
+  rev: number;
+}
+export interface HeadingAnchorRetired {
+  note_id: string;
+  anchor_id: string;
+  state: HeadingAnchorRetiredState;
+  retired_rev: number | null;
+}
+export type HeadingAnchorResolution = HeadingAnchorLive | HeadingAnchorRetired;
+export interface HeadingPending {
+  status: "pending";
+  detail: string;
+  note_id: string;
+  rev?: number;
+}
+export type HeadingListResult = HeadingAnchorList | HeadingPending;
+export type HeadingAnchorResult = HeadingAnchorResolution | HeadingPending;
+export interface SectionLink {
+  id: string;
+  source_note_id: string;
+  target_note_id: string;
+  target_anchor_id: string;
+  label_mode: SectionLinkLabelMode;
+  caption: string | null;
+  version: number;
+}
+export interface SectionLinkDelete {
+  id: string;
+  deleted: true;
+}
+interface SectionLinkCreateBase {
+  expected_source_rev: number;
+  target_note_id: string;
+  target_anchor_id: string;
+  expected_target_rev: number;
+}
+export type SectionLinkCreateRequest =
+  | (SectionLinkCreateBase & { label_mode: "live" })
+  | (SectionLinkCreateBase & { label_mode: "static"; caption: string });
+interface SectionLinkUpdateBase extends SectionLinkCreateBase {
+  expected_old_target_rev: number;
+  expected_link_version: number;
+}
+export type SectionLinkUpdateRequest =
+  | (SectionLinkUpdateBase & { label_mode: "live" })
+  | (SectionLinkUpdateBase & { label_mode: "static"; caption: string });
+export interface SectionLinkDeleteRequest {
+  expected_source_rev: number;
+  expected_old_target_rev: number;
+  expected_link_version: number;
+}
+export interface SectionBacklinkGroup {
+  anchor_id: string;
+  state: HeadingAnchorState;
+  title: string | null;
+  level: number | null;
+  start: number | null;
+  end: number | null;
+  section_end: number | null;
+  parent_anchor_id: string | null;
+  retired_rev: number | null;
+  source_count: number;
+}
+export interface SectionBacklinkAnchorMeta {
+  anchor_id: string;
+  state: HeadingAnchorState;
+  title: string | null;
+  level: number | null;
+  start: number | null;
+  end: number | null;
+  section_end: number | null;
+  parent_anchor_id: string | null;
+  retired_rev: number | null;
+}
+export interface SectionBacklinksSummary {
+  note_id: string;
+  rev: number;
+  parser_version: string;
+  groups: SectionBacklinkGroup[];
+}
+export interface SectionBacklinkEntry {
+  link_id: string;
+  source_note_id: string;
+  source_title: string;
+  target_anchor_id: string;
+  label_mode: SectionLinkLabelMode;
+  caption: string | null;
+  link_version: number;
+}
+export interface SectionBacklinkGroupPage {
+  note_id: string;
+  rev: number;
+  parser_version: string;
+  anchor: SectionBacklinkAnchorMeta;
+  source_count: number;
+  entries: SectionBacklinkEntry[];
+  next_cursor: string | null;
+  has_more: boolean;
+}
+export type SectionBacklinksResult =
+  SectionBacklinksSummary | SectionBacklinkGroupPage | HeadingPending;
+const SECTION_UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+function isSectionRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+export function isCanonicalSectionUuid(value: unknown): value is string {
+  return typeof value === "string" && value.length === 36 && SECTION_UUID_PATTERN.test(value);
+}
+function isSectionString(value: unknown, max = 512): value is string {
+  return typeof value === "string" && value.length <= max;
+}
+function isSectionPositiveInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+function isSectionNonNegativeInt(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+function isExactSectionKeys(item: Record<string, unknown>, keys: readonly string[]): boolean {
+  const own = Object.keys(item);
+  return (
+    own.length === keys.length &&
+    keys.every((key) => Object.prototype.hasOwnProperty.call(item, key))
+  );
+}
+function isSectionPending(value: unknown): value is HeadingPending {
+  if (!isSectionRecord(value)) return false;
+  const keys =
+    value.rev === undefined
+      ? ["status", "detail", "note_id"]
+      : ["status", "detail", "note_id", "rev"];
+  return (
+    isExactSectionKeys(value, keys) &&
+    value.status === "pending" &&
+    isSectionString(value.detail, 200) &&
+    (value.detail as string).length > 0 &&
+    isCanonicalSectionUuid(value.note_id) &&
+    (value.rev === undefined || isSectionPositiveInt(value.rev))
+  );
+}
+export function isHeadingPending(value: unknown): value is HeadingPending {
+  return isSectionPending(value);
+}
+export function isSectionBacklinksPending(value: unknown): value is HeadingPending {
+  return isSectionPending(value);
+}
+function isSectionLabelMode(value: unknown): value is SectionLinkLabelMode {
+  return value === "live" || value === "static";
+}
+function isSectionCaptionPair(mode: unknown, caption: unknown, hasCaption: boolean): boolean {
+  if (!isSectionLabelMode(mode)) return false;
+  if (mode === "live") return hasCaption ? caption === null : true;
+  return (
+    typeof caption === "string" &&
+    caption.length > 0 &&
+    caption.length <= 500 &&
+    !caption.includes("\x00")
+  );
+}
+function isHeadingAnchorInfo(value: unknown): value is HeadingAnchorInfo {
+  if (!isSectionRecord(value)) return false;
+  if (
+    !isExactSectionKeys(value, [
+      "anchor_id",
+      "title",
+      "level",
+      "start",
+      "end",
+      "section_end",
+      "parent_anchor_id",
+      "state",
+    ])
+  )
+    return false;
+  const level = value.level;
+  const start = value.start,
+    end = value.end,
+    sectionEnd = value.section_end;
+  return (
+    isCanonicalSectionUuid(value.anchor_id) &&
+    typeof value.title === "string" &&
+    typeof level === "number" &&
+    Number.isSafeInteger(level) &&
+    level >= 1 &&
+    level <= 6 &&
+    isSectionNonNegativeInt(start) &&
+    isSectionNonNegativeInt(end) &&
+    isSectionNonNegativeInt(sectionEnd) &&
+    start <= end &&
+    end <= sectionEnd &&
+    (value.parent_anchor_id === null || isCanonicalSectionUuid(value.parent_anchor_id)) &&
+    value.state === "live"
+  );
+}
+export function isHeadingAnchorList(value: unknown): value is HeadingAnchorList {
+  if (!isSectionRecord(value)) return false;
+  if (!isExactSectionKeys(value, ["note_id", "rev", "parser_version", "headings"])) return false;
+  return (
+    isCanonicalSectionUuid(value.note_id) &&
+    isSectionPositiveInt(value.rev) &&
+    isSectionString(value.parser_version, 64) &&
+    (value.parser_version as string).length > 0 &&
+    Array.isArray(value.headings) &&
+    value.headings.every(isHeadingAnchorInfo)
+  );
+}
+export function isHeadingAnchorLive(value: unknown): value is HeadingAnchorLive {
+  if (!isSectionRecord(value)) return false;
+  if (
+    !isExactSectionKeys(value, [
+      "note_id",
+      "rev",
+      "anchor_id",
+      "title",
+      "level",
+      "start",
+      "end",
+      "section_end",
+      "parent_anchor_id",
+      "state",
+    ])
+  )
+    return false;
+  const info = { ...value };
+  delete info.note_id;
+  delete info.rev;
+  return (
+    isCanonicalSectionUuid(value.note_id) &&
+    isSectionPositiveInt(value.rev) &&
+    isHeadingAnchorInfo(info)
+  );
+}
+export function isHeadingAnchorRetired(value: unknown): value is HeadingAnchorRetired {
+  if (!isSectionRecord(value)) return false;
+  if (!isExactSectionKeys(value, ["note_id", "anchor_id", "state", "retired_rev"])) return false;
+  return (
+    isCanonicalSectionUuid(value.note_id) &&
+    isCanonicalSectionUuid(value.anchor_id) &&
+    (value.state === "deleted" || value.state === "ambiguous") &&
+    (value.retired_rev === null || isSectionPositiveInt(value.retired_rev))
+  );
+}
+export function isHeadingAnchorResolution(value: unknown): value is HeadingAnchorResolution {
+  return isHeadingAnchorLive(value) || isHeadingAnchorRetired(value);
+}
+export function isSectionLink(value: unknown): value is SectionLink {
+  if (!isSectionRecord(value)) return false;
+  if (
+    !isExactSectionKeys(value, [
+      "id",
+      "source_note_id",
+      "target_note_id",
+      "target_anchor_id",
+      "label_mode",
+      "caption",
+      "version",
+    ])
+  )
+    return false;
+  return (
+    isCanonicalSectionUuid(value.id) &&
+    isCanonicalSectionUuid(value.source_note_id) &&
+    isCanonicalSectionUuid(value.target_note_id) &&
+    isCanonicalSectionUuid(value.target_anchor_id) &&
+    isSectionLabelMode(value.label_mode) &&
+    isSectionCaptionPair(value.label_mode, value.caption, true) &&
+    isSectionPositiveInt(value.version)
+  );
+}
+export function isSectionLinkDelete(value: unknown, id?: string): value is SectionLinkDelete {
+  if (!isSectionRecord(value)) return false;
+  if (!isExactSectionKeys(value, ["id", "deleted"])) return false;
+  return (
+    isCanonicalSectionUuid(value.id) &&
+    (id === undefined || value.id === id) &&
+    value.deleted === true
+  );
+}
+function isSectionAnchorMeta(value: unknown, withCount: boolean): boolean {
+  if (!isSectionRecord(value)) return false;
+  const keys = withCount
+    ? [
+        "anchor_id",
+        "state",
+        "title",
+        "level",
+        "start",
+        "end",
+        "section_end",
+        "parent_anchor_id",
+        "retired_rev",
+        "source_count",
+      ]
+    : [
+        "anchor_id",
+        "state",
+        "title",
+        "level",
+        "start",
+        "end",
+        "section_end",
+        "parent_anchor_id",
+        "retired_rev",
+      ];
+  if (!isExactSectionKeys(value, keys)) return false;
+  if (!isCanonicalSectionUuid(value.anchor_id)) return false;
+  if (withCount && !isSectionPositiveInt(value.source_count)) return false;
+  if (value.state === "live") {
+    return (
+      typeof value.title === "string" &&
+      typeof value.level === "number" &&
+      Number.isSafeInteger(value.level) &&
+      value.level >= 1 &&
+      value.level <= 6 &&
+      isSectionNonNegativeInt(value.start) &&
+      isSectionNonNegativeInt(value.end) &&
+      isSectionNonNegativeInt(value.section_end) &&
+      value.start <= value.end &&
+      value.end <= value.section_end &&
+      (value.parent_anchor_id === null || isCanonicalSectionUuid(value.parent_anchor_id)) &&
+      value.retired_rev === null
+    );
+  }
+  if (value.state !== "deleted" && value.state !== "ambiguous") return false;
+  return (
+    value.title === null &&
+    value.level === null &&
+    value.start === null &&
+    value.end === null &&
+    value.section_end === null &&
+    value.parent_anchor_id === null &&
+    (value.retired_rev === null || isSectionPositiveInt(value.retired_rev))
+  );
+}
+export function isSectionBacklinkGroup(value: unknown): value is SectionBacklinkGroup {
+  return isSectionAnchorMeta(value, true);
+}
+export function isSectionBacklinksSummary(value: unknown): value is SectionBacklinksSummary {
+  if (!isSectionRecord(value)) return false;
+  if (!isExactSectionKeys(value, ["note_id", "rev", "parser_version", "groups"])) return false;
+  return (
+    isCanonicalSectionUuid(value.note_id) &&
+    isSectionPositiveInt(value.rev) &&
+    isSectionString(value.parser_version, 64) &&
+    (value.parser_version as string).length > 0 &&
+    Array.isArray(value.groups) &&
+    value.groups.every(isSectionBacklinkGroup)
+  );
+}
+export function isSectionBacklinkEntry(value: unknown): value is SectionBacklinkEntry {
+  if (!isSectionRecord(value)) return false;
+  if (
+    !isExactSectionKeys(value, [
+      "link_id",
+      "source_note_id",
+      "source_title",
+      "target_anchor_id",
+      "label_mode",
+      "caption",
+      "link_version",
+    ])
+  )
+    return false;
+  return (
+    isCanonicalSectionUuid(value.link_id) &&
+    isCanonicalSectionUuid(value.source_note_id) &&
+    typeof value.source_title === "string" &&
+    isCanonicalSectionUuid(value.target_anchor_id) &&
+    isSectionLabelMode(value.label_mode) &&
+    isSectionCaptionPair(value.label_mode, value.caption, true) &&
+    isSectionPositiveInt(value.link_version)
+  );
+}
+export function isSectionBacklinkGroupPage(value: unknown): value is SectionBacklinkGroupPage {
+  if (!isSectionRecord(value)) return false;
+  if (
+    !isExactSectionKeys(value, [
+      "note_id",
+      "rev",
+      "parser_version",
+      "anchor",
+      "source_count",
+      "entries",
+      "next_cursor",
+      "has_more",
+    ])
+  )
+    return false;
+  if (
+    !isCanonicalSectionUuid(value.note_id) ||
+    !isSectionPositiveInt(value.rev) ||
+    !isSectionString(value.parser_version, 64) ||
+    !(value.parser_version as string).length
+  )
+    return false;
+  if (!isSectionAnchorMeta(value.anchor, false)) return false;
+  if (!isSectionPositiveInt(value.source_count)) return false;
+  if (!Array.isArray(value.entries) || !value.entries.every(isSectionBacklinkEntry)) return false;
+  if (typeof value.has_more !== "boolean") return false;
+  const cursor = value.next_cursor;
+  if (
+    cursor !== null &&
+    !(typeof cursor === "string" && cursor.length > 0 && cursor.length <= 2048)
+  )
+    return false;
+  if (value.has_more !== (cursor !== null)) return false;
+  const anchorId = (value.anchor as Record<string, unknown>).anchor_id;
+  return value.entries.every(
+    (entry) => (entry as SectionBacklinkEntry).target_anchor_id === anchorId,
+  );
+}
+export function isSectionBacklinksSummaryOrPage(
+  value: unknown,
+): value is SectionBacklinksSummary | SectionBacklinkGroupPage {
+  return isSectionBacklinksSummary(value) || isSectionBacklinkGroupPage(value);
+}
 export type AgentModelChoice =
   | { engine: "local" }
   | {
@@ -1311,6 +1747,30 @@ export interface WikiClient {
   (path: "/preview", options?: ClientOptions): Promise<{ html: string }>;
   (path: "/preview-blocks", options?: ClientOptions): Promise<{ html: string[] }>;
   (path: "/import", options?: ClientOptions): Promise<{ created: string[] }>;
+  (
+    path: `/notes/${string}/headings`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<HeadingListResult>;
+  (
+    path: `/notes/${string}/headings/${string}`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<HeadingAnchorResult>;
+  (
+    path: `/notes/${string}/section-backlinks${string}`,
+    options?: ClientOptions & { method?: "GET" },
+  ): Promise<SectionBacklinksResult>;
+  (
+    path: `/notes/${string}/section-links`,
+    options: ClientOptions & { method: "POST"; body: SectionLinkCreateRequest },
+  ): Promise<SectionLink>;
+  (
+    path: `/notes/${string}/section-links/${string}`,
+    options: ClientOptions & { method: "PATCH"; body: SectionLinkUpdateRequest },
+  ): Promise<SectionLink>;
+  (
+    path: `/notes/${string}/section-links/${string}`,
+    options: ClientOptions & { method: "DELETE"; body: SectionLinkDeleteRequest },
+  ): Promise<SectionLinkDelete>;
   <T = unknown>(path: string, options?: ClientOptions): Promise<T>;
 }
 export interface SessionBindings {

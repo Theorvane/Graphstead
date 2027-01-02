@@ -1,0 +1,1894 @@
+import assert from "node:assert/strict";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { createCollectionFixture } from "./collections-browser-fixture.mjs";
+
+const { chromium } = createRequire(import.meta.url)("playwright-core");
+const distDir = process.argv[2] || "frontend/dist";
+const outputDir = "test-results/section-anchors";
+mkdirSync(outputDir, { recursive: true });
+
+const TARGET = "11111111-1111-4111-8111-111111111111";
+const EDITOR = "55555555-5555-4555-8555-555555555555";
+const OTHER = "66666666-6666-4666-8666-666666666666";
+const SOURCE_A = "22222222-2222-4222-8222-222222222222";
+const SOURCE_B = "33333333-3333-4333-8333-333333333333";
+const SOURCE_C = "44444444-4444-4444-8444-444444444444";
+const ANCHORS = {
+  root: "a0000000-0000-4000-8000-000000000001",
+  alpha: "a0000000-0000-4000-8000-000000000002",
+  deep: "a0000000-0000-4000-8000-000000000003",
+  beta: "a0000000-0000-4000-8000-000000000004",
+  korean: "a0000000-0000-4000-8000-000000000005",
+  literal: "a0000000-0000-4000-8000-000000000006",
+  deleted: "a0000000-0000-4000-8000-000000000007",
+  ambiguous: "a0000000-0000-4000-8000-000000000008",
+};
+const RETIRED = {
+  [ANCHORS.deleted]: { state: "deleted", retired_rev: 3 },
+  [ANCHORS.ambiguous]: { state: "ambiguous", retired_rev: 2 },
+};
+const LINKS = {
+  alphaA: "b0000000-0000-4000-8000-000000000001",
+  alphaB: "b0000000-0000-4000-8000-000000000002",
+  alphaC: "b0000000-0000-4000-8000-000000000003",
+  deepA: "b0000000-0000-4000-8000-000000000004",
+  deletedA: "b0000000-0000-4000-8000-000000000005",
+  deletedC: "b0000000-0000-4000-8000-000000000006",
+  ambiguousA: "b0000000-0000-4000-8000-000000000007",
+  ambiguousB: "b0000000-0000-4000-8000-000000000008",
+};
+const PARSER = "heading-anchors-v1";
+const XSS_SOURCE = 'Source <img src=x onerror="window.__entryXss=1">';
+const XSS_CAPTION = 'Caption <img src=x onerror="window.__captionXss=1">';
+const XSS_HEADING = 'Literal <img src=x onerror="window.__headingXss=1">';
+const XSS_XSS = 'Title <img src=x onerror="window.__titleXss=1">';
+
+const filler = Array.from(
+  { length: 26 },
+  (_, index) =>
+    `Filler paragraph ${index} keeps the target headings below the initial viewport for scroll checks.`,
+).join("\n\n");
+const TARGET_BODY = `# Target page\n\n${filler}\n\n## Alpha\n\nalpha body\n\n### Deep\n\ndeep body\n\n## Beta\n\nbeta body\n\n## 제목 😀\n\nkorean body\n\n## Literal\n\nliteral body\n`;
+const EDITOR_BODY = "# Editor page\n\nintro paragraph\n\n## Draft\n\ndraft body\n";
+
+function buildHeadingCatalog(body) {
+  const lines = body.split("\n");
+  const raw = [];
+  let charPos = 0;
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index];
+    const match = /^(#{1,6}) (.+)$/.exec(line);
+    if (match) {
+      raw.push({
+        level: match[1].length,
+        title: match[2].trim(),
+        startChar: charPos,
+        endChar: charPos + line.length,
+      });
+    }
+    charPos += line.length + (index < lines.length - 1 ? 1 : 0);
+  }
+  const ids = [
+    ANCHORS.root,
+    ANCHORS.alpha,
+    ANCHORS.deep,
+    ANCHORS.beta,
+    ANCHORS.korean,
+    ANCHORS.literal,
+  ];
+  assert.equal(raw.length, ids.length, "heading fixture count");
+  const byteLength = (charOffset) => Buffer.byteLength(body.slice(0, charOffset), "utf8");
+  const open = [];
+  const entries = raw.map((item, index) => {
+    while (open.length && raw[open.at(-1)].level >= item.level) open.pop();
+    const parent = open.length ? ids[open.at(-1)] : null;
+    open.push(index);
+    let sectionEndChar = body.length;
+    for (let next = index + 1; next < raw.length; next += 1) {
+      if (raw[next].level <= item.level) {
+        sectionEndChar = raw[next].startChar;
+        break;
+      }
+    }
+    return {
+      anchor_id: ids[index],
+      title: item.title,
+      level: item.level,
+      start: byteLength(item.startChar),
+      end: byteLength(item.endChar),
+      section_end: byteLength(sectionEndChar),
+      parent_anchor_id: parent,
+      state: "live",
+    };
+  });
+  const literal = entries.find((item) => item.anchor_id === ANCHORS.literal);
+  if (literal) literal.title = XSS_HEADING;
+  return {
+    list: entries,
+    byAnchor: new Map(entries.map((entry) => [entry.anchor_id, entry])),
+  };
+}
+
+const catalog = buildHeadingCatalog(TARGET_BODY);
+
+function createSectionState(overrides = {}) {
+  const link = (id, source, anchor, extra = {}) => ({
+    id,
+    source_note_id: source,
+    target_note_id: TARGET,
+    target_anchor_id: anchor,
+    label_mode: extra.label_mode || "live",
+    caption: extra.label_mode === "static" ? (extra.caption ?? "") : null,
+    version: extra.version ?? 1,
+  });
+  return {
+    gateDisabled: false,
+    revokeTarget: false,
+    headingsPending: 0,
+    headingsStatus: 200,
+    resolverPending: 0,
+    summaryPending: 0,
+    summaryStatus: 200,
+    pageStatus: 200,
+    pagePending: 0,
+    cursorConflictOnce: false,
+    pageSize: 50,
+    postStatus: null,
+    patchStatus: null,
+    deleteStatus: null,
+    holdNextSummary: false,
+    heldSummary: [],
+    sourceWrite: true,
+    nextLinkSeq: 1,
+    requests: [],
+    links: [
+      link(LINKS.alphaA, SOURCE_A, ANCHORS.alpha, { version: 1 }),
+      link(LINKS.alphaB, SOURCE_B, ANCHORS.alpha, {
+        label_mode: "static",
+        caption: XSS_CAPTION,
+        version: 2,
+      }),
+      link(LINKS.alphaC, SOURCE_C, ANCHORS.alpha, { version: 1 }),
+      link(LINKS.deepA, SOURCE_A, ANCHORS.deep, { version: 1 }),
+      link(LINKS.deletedA, SOURCE_A, ANCHORS.deleted, { version: 1 }),
+      link(LINKS.deletedC, SOURCE_C, ANCHORS.deleted, { version: 4 }),
+      link(LINKS.ambiguousA, SOURCE_A, ANCHORS.ambiguous, { version: 2 }),
+      link(LINKS.ambiguousB, SOURCE_B, ANCHORS.ambiguous, { version: 1 }),
+    ],
+    ...overrides,
+  };
+}
+
+function note(id, title, body, rev) {
+  return {
+    id,
+    workspace_id: "w",
+    title,
+    body,
+    rev,
+    indexed: 1,
+    updated: "2026-01-01T00:00:00Z",
+    icon: "",
+    cover: "",
+    collaborative: false,
+    restricted: false,
+  };
+}
+
+const stats = {
+  scenarios: 0,
+  passed: 0,
+  failed: 0,
+  pages: 0,
+  uncaughtErrors: 0,
+  unexpectedConsoleErrors: 0,
+  expectedResourceErrors: 0,
+  externalRequests: 0,
+  cspViolations: 0,
+};
+const results = [];
+const EXPECTED_CONSOLE_ERROR =
+  /Failed to load resource: the server responded with a status of (400|401|403|404|409|410|422|429|503)/;
+
+function copyFor(lang) {
+  return {
+    en: {
+      connections: "Connections",
+      outline: "Outline",
+      chooseSection: "Choose section",
+      wholeDocument: "Whole document",
+      pendingHeading: "Heading reconciliation is pending.",
+      retry: "Retry",
+      back: "Back",
+      close: "Close",
+      createSectionLink: "Create section link",
+      creating: "Creating…",
+      created: "Section link created.",
+      conflict: "This page changed. Refresh and try again.",
+      refresh: "Refresh",
+      retiredTarget: "The destination heading was deleted or is ambiguous.",
+      revoked: "This page is no longer available.",
+      liveTitle: "Use live heading title",
+      customCaption: "Use a custom caption",
+      captionLabel: "Caption",
+      sectionBacklinksTitle: "Section backlinks",
+      pending: "Heading reconciliation is pending.",
+      loadError: "Could not load section backlinks.",
+      noBacklinks: "No section backlinks.",
+      repairLink: "Repair link",
+      repairTitle: "Repair section link",
+      deletedState: "Deleted",
+      ambiguousState: "Ambiguous",
+      retarget: "Retarget link",
+      remove: "Remove link",
+      confirmRemove: "Confirm remove",
+      cancel: "Cancel",
+      repairRetargeted: "Section link retargeted.",
+      repairRemoved: "Section link removed.",
+      jump: "Jump to heading",
+      refreshChanged: "Section backlinks changed and were refreshed.",
+      loadMore: "Load more",
+      sourcePages: (count) => `${count} source pages`,
+      docLinkOption: "Link to document",
+    },
+    ko: {
+      connections: "연결",
+      outline: "목차",
+      chooseSection: "섹션 선택",
+      wholeDocument: "문서 전체",
+      pendingHeading: "제목 정리를 기다리는 중입니다.",
+      retry: "다시 시도",
+      back: "뒤로",
+      close: "닫기",
+      createSectionLink: "섹션 링크 만들기",
+      creating: "만드는 중…",
+      created: "섹션 링크를 만들었습니다.",
+      conflict: "문서가 바뀌었습니다. 새로고침 후 다시 시도하세요.",
+      refresh: "새로고침",
+      retiredTarget: "대상 제목이 삭제되었거나 모호합니다.",
+      revoked: "이 문서는 더 이상 사용할 수 없습니다.",
+      liveTitle: "현재 제목 사용",
+      customCaption: "사용자 캡션 사용",
+      captionLabel: "캡션",
+      sectionBacklinksTitle: "섹션 백링크",
+      pending: "제목 정리를 기다리는 중입니다.",
+      loadError: "섹션 백링크를 불러오지 못했습니다.",
+      noBacklinks: "섹션 백링크가 없습니다.",
+      repairLink: "링크 복구",
+      repairTitle: "섹션 링크 복구",
+      deletedState: "삭제됨",
+      ambiguousState: "모호함",
+      retarget: "링크 대상 변경",
+      remove: "링크 삭제",
+      confirmRemove: "삭제 확인",
+      cancel: "취소",
+      repairRetargeted: "섹션 링크 대상을 변경했습니다.",
+      repairRemoved: "섹션 링크를 삭제했습니다.",
+      jump: "제목으로 이동",
+      refreshChanged: "섹션 백링크가 바뀌어 새로고침했습니다.",
+      loadMore: "더 불러오기",
+      sourcePages: (count) => `원본 문서 ${count}개`,
+      docLinkOption: "문서 링크",
+    },
+  }[lang];
+}
+
+async function waitForCondition(predicate, message = "condition", timeout = 8000) {
+  const deadline = Date.now() + timeout;
+  while (Date.now() < deadline) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  assert.ok(await predicate(), message);
+}
+
+async function scenario(name, fn) {
+  stats.scenarios += 1;
+  if (process.env.ONLY && !name.includes(process.env.ONLY)) return;
+  try {
+    await fn();
+    stats.passed += 1;
+    results.push({ name, ok: true });
+    console.log("PASS", name);
+  } catch (error) {
+    stats.failed += 1;
+    results.push({ name, ok: false, error: error.message });
+    console.error("FAIL", name, "\n ", error.stack?.split("\n").slice(0, 14).join("\n  "));
+  }
+}
+
+function metaFor(anchorId) {
+  const live = catalog.byAnchor.get(anchorId);
+  if (live) {
+    return {
+      anchor_id: live.anchor_id,
+      state: "live",
+      title: live.title,
+      level: live.level,
+      start: live.start,
+      end: live.end,
+      section_end: live.section_end,
+      parent_anchor_id: live.parent_anchor_id,
+      retired_rev: null,
+    };
+  }
+  const retired = RETIRED[anchorId];
+  if (!retired) return null;
+  return {
+    anchor_id: anchorId,
+    state: retired.state,
+    title: null,
+    level: null,
+    start: null,
+    end: null,
+    section_end: null,
+    parent_anchor_id: null,
+    retired_rev: retired.retired_rev,
+  };
+}
+
+function summaryPayload(base, state) {
+  const anchors = [...new Set(state.links.map((item) => item.target_anchor_id))];
+  const groups = anchors
+    .map((anchorId) => {
+      const meta = metaFor(anchorId);
+      if (!meta) return null;
+      const entries = state.links.filter((item) => item.target_anchor_id === anchorId);
+      return {
+        ...meta,
+        source_count: new Set(entries.map((item) => item.source_note_id)).size,
+      };
+    })
+    .filter(Boolean)
+    .filter((group) => group.source_count > 0);
+  groups.sort((left, right) => {
+    const leftRank =
+      left.state === "live"
+        ? [0, left.start, left.anchor_id]
+        : [1, left.retired_rev || 0, left.anchor_id];
+    const rightRank =
+      right.state === "live"
+        ? [0, right.start, right.anchor_id]
+        : [1, right.retired_rev || 0, right.anchor_id];
+    return (
+      leftRank[0] - rightRank[0] ||
+      leftRank[1] - rightRank[1] ||
+      leftRank[2].localeCompare(rightRank[2])
+    );
+  });
+  return {
+    note_id: TARGET,
+    rev: base.notes.get(TARGET).rev,
+    parser_version: PARSER,
+    groups,
+  };
+}
+
+function entryPayload(base, link) {
+  const source = base.notes.get(link.source_note_id);
+  return {
+    link_id: link.id,
+    source_note_id: link.source_note_id,
+    source_title: source?.title ?? "Unknown source",
+    target_anchor_id: link.target_anchor_id,
+    label_mode: link.label_mode,
+    caption: link.label_mode === "static" ? link.caption : null,
+    link_version: link.version,
+  };
+}
+
+function linkPayload(link) {
+  return {
+    id: link.id,
+    source_note_id: link.source_note_id,
+    target_note_id: link.target_note_id,
+    target_anchor_id: link.target_anchor_id,
+    label_mode: link.label_mode,
+    caption: link.label_mode === "static" ? link.caption : null,
+    version: link.version,
+  };
+}
+
+function fail(route, status, detail) {
+  return route.fulfill({ status, json: { detail } });
+}
+
+async function handleSectionRoute(route, base, state) {
+  const request = route.request();
+  const url = new URL(request.url());
+  if (url.hostname !== "example.invalid") return false;
+  const path = url.pathname;
+  const method = request.method();
+  const isSectionPath = new RegExp(
+    `^/api/notes/(?:${TARGET}|${EDITOR}|${OTHER}|${SOURCE_A}|${SOURCE_B}|${SOURCE_C})/(?:headings(?:/[^/]+)?|section-backlinks|section-links(?:/[^/]+)?)$`,
+  ).test(path);
+  if (!isSectionPath) {
+    if (state.sourceWrite === false && method === "GET") {
+      const match = /^\/api\/notes\/([^/]+)\/permissions$/.exec(path);
+      if (match && [SOURCE_A, SOURCE_B, SOURCE_C].includes(decodeURIComponent(match[1]))) {
+        return route.fulfill({
+          json: {
+            id: decodeURIComponent(match[1]),
+            read: true,
+            write: false,
+            admin: false,
+            restricted: false,
+            parent_id: null,
+            grants: [],
+          },
+        });
+      }
+    }
+    return false;
+  }
+  let body = null;
+  if (method !== "GET" && method !== "HEAD") {
+    try {
+      body = request.postDataJSON();
+    } catch {
+      body = null;
+    }
+  }
+  state.requests.push({
+    method,
+    path,
+    search: url.search,
+    query: Object.fromEntries(url.searchParams),
+    body,
+    headers: request.headers(),
+  });
+  if (state.gateDisabled) return fail(route, 404, "Not found");
+  if (state.revokeTarget) return fail(route, 404, "Note not found or outside permitted scope");
+  const targetRev = base.notes.get(TARGET).rev;
+  const pending = () => ({
+    status: "pending",
+    detail: "Heading reconciliation pending",
+    note_id: TARGET,
+    rev: targetRev,
+  });
+
+  const headingListMatch = path === `/api/notes/${TARGET}/headings` && method === "GET";
+  if (headingListMatch) {
+    if (state.headingsStatus !== 200) return fail(route, state.headingsStatus, "Forbidden");
+    if (state.headingsPending > 0) {
+      state.headingsPending -= 1;
+      return route.fulfill({ status: 202, json: pending() });
+    }
+    return route.fulfill({
+      json: {
+        note_id: TARGET,
+        rev: targetRev,
+        parser_version: PARSER,
+        headings: catalog.list,
+      },
+    });
+  }
+  const resolverMatch = new RegExp(`^/api/notes/${TARGET}/headings/([^/]+)$`).exec(path);
+  if (resolverMatch && method === "GET") {
+    const anchorId = decodeURIComponent(resolverMatch[1]);
+    if (state.resolverPending > 0) {
+      state.resolverPending -= 1;
+      return route.fulfill({ status: 202, json: pending() });
+    }
+    const live = catalog.byAnchor.get(anchorId);
+    if (live) {
+      return route.fulfill({
+        json: { note_id: TARGET, rev: targetRev, ...live },
+      });
+    }
+    const retired = RETIRED[anchorId];
+    if (retired) {
+      return route.fulfill({
+        status: 410,
+        json: {
+          note_id: TARGET,
+          anchor_id: anchorId,
+          state: retired.state,
+          retired_rev: retired.retired_rev,
+        },
+      });
+    }
+    return fail(route, 404, "Heading anchor not found");
+  }
+  const backlinksMatch = path === `/api/notes/${TARGET}/section-backlinks` && method === "GET";
+  if (backlinksMatch) {
+    if (state.summaryStatus !== 200) {
+      return fail(
+        route,
+        state.summaryStatus,
+        state.summaryStatus === 404 ? "Section backlinks not found" : "Forbidden",
+      );
+    }
+    if (state.summaryPending > 0) {
+      state.summaryPending -= 1;
+      return route.fulfill({ status: 202, json: pending() });
+    }
+    const anchorId = url.searchParams.get("anchor");
+    if (anchorId === null) {
+      const payload = summaryPayload(base, state);
+      if (state.holdNextSummary) {
+        state.holdNextSummary = false;
+        return new Promise((resolve) => {
+          state.heldSummary.push(async () => {
+            try {
+              await route.fulfill({ json: payload });
+            } catch {}
+            resolve();
+          });
+        });
+      }
+      return route.fulfill({ json: payload });
+    }
+    if (state.pageStatus !== 200) return fail(route, state.pageStatus, "Forbidden");
+    if (state.pagePending > 0) {
+      state.pagePending -= 1;
+      return route.fulfill({ status: 202, json: pending() });
+    }
+    const cursor = url.searchParams.get("cursor");
+    if (state.cursorConflictOnce && cursor) {
+      state.cursorConflictOnce = false;
+      return fail(route, 409, "Section backlinks changed; retry");
+    }
+    const meta = metaFor(anchorId);
+    if (!meta) return fail(route, 404, "Section backlinks not found");
+    const all = state.links
+      .filter((item) => item.target_note_id === TARGET && item.target_anchor_id === anchorId)
+      .sort(
+        (left, right) =>
+          left.source_note_id.localeCompare(right.source_note_id) ||
+          left.id.localeCompare(right.id),
+      );
+    if (all.length === 0) return fail(route, 404, "Section backlinks not found");
+    const sourceCount = new Set(all.map((item) => item.source_note_id)).size;
+    const pageSize = state.pageSize || 50;
+    let offset = 0;
+    if (cursor) {
+      const match = /-(\d+)$/.exec(cursor);
+      if (!match) return fail(route, 400, "Invalid cursor");
+      offset = Number(match[1]);
+    }
+    const slice = all.slice(offset, offset + pageSize);
+    const nextOffset = offset + slice.length;
+    const hasMore = nextOffset < all.length;
+    const payload = {
+      note_id: TARGET,
+      rev: targetRev,
+      parser_version: PARSER,
+      anchor: meta,
+      source_count: sourceCount,
+      entries: slice.map((item) => entryPayload(base, item)),
+      next_cursor: hasMore ? `cursor-${anchorId}-${nextOffset}` : null,
+      has_more: hasMore,
+    };
+    return route.fulfill({ json: payload });
+  }
+  const createMatch = new RegExp(`^/api/notes/([^/]+)/section-links$`).exec(path);
+  if (createMatch && method === "POST") {
+    const sourceId = decodeURIComponent(createMatch[1]);
+    if (state.postStatus !== null) {
+      const status = state.postStatus;
+      const detail =
+        status === 409
+          ? "Source revision changed"
+          : status === 410
+            ? "Destination heading unavailable"
+            : "Note not found or outside permitted scope";
+      return fail(route, status, detail);
+    }
+    const source = base.notes.get(sourceId);
+    if (!source || !body || body.target_note_id !== TARGET)
+      return fail(route, 404, "Note not found or outside permitted scope");
+    if (body.expected_source_rev !== source.rev) return fail(route, 409, "Source revision changed");
+    if (body.expected_target_rev !== targetRev)
+      return fail(route, 409, "Destination revision changed");
+    if (!catalog.byAnchor.has(body.target_anchor_id))
+      return fail(route, 409, "Destination heading unavailable");
+    if (
+      body.label_mode === "static" &&
+      (typeof body.caption !== "string" || !body.caption.trim())
+    ) {
+      return fail(route, 400, "Invalid section link request");
+    }
+    const id = `c0000000-0000-4000-8000-00000000000${state.nextLinkSeq++}`;
+    const link = {
+      id,
+      source_note_id: sourceId,
+      target_note_id: TARGET,
+      target_anchor_id: body.target_anchor_id,
+      label_mode: body.label_mode,
+      caption: body.label_mode === "static" ? body.caption : null,
+      version: 1,
+    };
+    state.links.push(link);
+    return route.fulfill({ status: 201, json: linkPayload(link) });
+  }
+  const updateMatch = new RegExp(`^/api/notes/([^/]+)/section-links/([^/]+)$`).exec(path);
+  if (updateMatch) {
+    const sourceId = decodeURIComponent(updateMatch[1]);
+    const linkId = decodeURIComponent(updateMatch[2]);
+    const link = state.links.find((item) => item.id === linkId && item.source_note_id === sourceId);
+    if (!link) return fail(route, 404, "Section link not found");
+    if (method === "PATCH") {
+      if (state.patchStatus !== null) {
+        const status = state.patchStatus;
+        const detail =
+          status === 409
+            ? "Source revision changed"
+            : status === 410
+              ? "Destination heading unavailable"
+              : status === 403
+                ? "Forbidden"
+                : "Section link not found";
+        return fail(route, status, detail);
+      }
+      const source = base.notes.get(sourceId);
+      if (!source || !body) return fail(route, 404, "Section link not found");
+      if (body.expected_source_rev !== source.rev)
+        return fail(route, 409, "Source revision changed");
+      if (body.expected_old_target_rev !== targetRev)
+        return fail(route, 409, "Old target revision changed");
+      if (body.expected_target_rev !== targetRev)
+        return fail(route, 409, "Destination revision changed");
+      if (body.expected_link_version !== link.version)
+        return fail(route, 409, "Section link changed");
+      if (!catalog.byAnchor.has(body.target_anchor_id))
+        return fail(route, 409, "Destination heading unavailable");
+      link.target_note_id = body.target_note_id;
+      link.target_anchor_id = body.target_anchor_id;
+      link.label_mode = body.label_mode;
+      link.caption = body.label_mode === "static" ? body.caption : null;
+      link.version += 1;
+      return route.fulfill({ json: linkPayload(link) });
+    }
+    if (method === "DELETE") {
+      if (state.deleteStatus !== null) {
+        const status = state.deleteStatus;
+        const detail =
+          status === 409
+            ? "Source revision changed"
+            : status === 404
+              ? "Section link not found"
+              : "Section link changed";
+        return fail(route, status, detail);
+      }
+      const source = base.notes.get(sourceId);
+      if (!source || !body) return fail(route, 404, "Section link not found");
+      if (body.expected_source_rev !== source.rev)
+        return fail(route, 409, "Source revision changed");
+      if (body.expected_old_target_rev !== targetRev)
+        return fail(route, 409, "Old target revision changed");
+      if (body.expected_link_version !== link.version)
+        return fail(route, 409, "Section link changed");
+      state.links = state.links.filter((item) => item.id !== linkId);
+      return route.fulfill({ json: { id: linkId, deleted: true } });
+    }
+  }
+  return fail(route, 404, "Not found");
+}
+
+async function withPage(browser, options, fn) {
+  const {
+    width = 1440,
+    height = width === 390 ? 844 : 900,
+    hasTouch = width === 390,
+    lang = "en",
+    theme = "light",
+    noteId = TARGET,
+    anchor = null,
+    setupSection,
+  } = options;
+  const base = createCollectionFixture({ role: "owner", lang, distDir });
+  base.notes.set(TARGET, note(TARGET, "Target page", TARGET_BODY, 4));
+  base.notes.set(EDITOR, note(EDITOR, "Editor page", EDITOR_BODY, 6));
+  base.notes.set(OTHER, note(OTHER, "Other page", "# Other page\n\nother body\n", 1));
+  base.notes.set(SOURCE_A, note(SOURCE_A, XSS_SOURCE, "# Source A\n", 2));
+  base.notes.set(SOURCE_B, note(SOURCE_B, "Second source", "# Source B\n", 3));
+  base.notes.set(SOURCE_C, note(SOURCE_C, "Third source", "# Source C\n", 5));
+  const state = createSectionState();
+  setupSection?.(state, base);
+  const context = await browser.newContext({
+    locale: lang === "ko" ? "ko-KR" : "en-US",
+    viewport: { width, height },
+    colorScheme: theme,
+    hasTouch,
+  });
+  const pageErrors = [];
+  const consoleErrors = [];
+  const externalRequests = [];
+  const cspViolations = [];
+  context.on("page", () => {
+    stats.pages += 1;
+  });
+  context.on("weberror", (webError) => {
+    stats.uncaughtErrors += 1;
+    pageErrors.push(webError.error()?.message ?? String(webError.error()));
+  });
+  context.on("console", (message) => {
+    const text = message.text();
+    if (/Content Security Policy|Refused to load/i.test(text)) {
+      stats.cspViolations += 1;
+      cspViolations.push(text);
+    }
+    if (message.type() !== "error") return;
+    if (EXPECTED_CONSOLE_ERROR.test(text)) {
+      stats.expectedResourceErrors += 1;
+      return;
+    }
+    stats.unexpectedConsoleErrors += 1;
+    consoleErrors.push(text);
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8000);
+  await context.addInitScript(
+    ({ lang: language, theme: colorScheme }) => {
+      if (location.origin !== "https://example.invalid") return;
+      localStorage.setItem("graphstead-lang", language);
+      localStorage.setItem("wiki-theme", colorScheme);
+      localStorage.setItem("graphstead-workspace", "w");
+    },
+    { lang, theme },
+  );
+  await context.route("**/*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.hostname !== "example.invalid") {
+      stats.externalRequests += 1;
+      externalRequests.push(url.href);
+      return route.abort();
+    }
+    if ((await handleSectionRoute(route, base, state)) !== false) return;
+    return base.serve(route);
+  });
+  try {
+    await page.goto(
+      `https://example.invalid/?workspace=w&note=${noteId}${anchor ? `&anchor=${anchor}` : ""}`,
+    );
+    await page.locator("#note-title").waitFor();
+    await fn({ page, base, state, width, height, lang, theme, copy: copyFor(lang) });
+    assert.deepEqual(pageErrors, [], "page errors");
+    assert.deepEqual(consoleErrors, [], "unexpected console errors");
+    assert.deepEqual(externalRequests, [], "external requests");
+    assert.deepEqual(cspViolations, [], "CSP violations");
+  } finally {
+    await context.close();
+  }
+}
+
+async function openConnections(page, width, copy) {
+  const mobile = width < 700;
+  const toggle = page.locator("[data-context-toggle='true']:visible").first();
+  if (mobile) {
+    if ((await page.locator(".sheet .ctx:visible").count()) === 0) await toggle.click();
+    const root = ".sheet .ctx:visible";
+    await page.locator(root).waitFor();
+    await page.locator(`${root} [role=tab]`).filter({ hasText: copy.connections }).click();
+    return root;
+  }
+  if ((await page.locator("#context .ctx:visible").count()) === 0) await toggle.click();
+  await page.locator("#context .ctx").waitFor();
+  await page.locator("#context .ctx [role=tab]").filter({ hasText: copy.connections }).click();
+  return "#context .ctx";
+}
+
+async function openOutline(page, width, copy) {
+  const mobile = width < 700;
+  const toggle = page.locator("[data-context-toggle='true']:visible").first();
+  if (mobile) {
+    if ((await page.locator(".sheet .ctx:visible").count()) === 0) await toggle.click();
+    const root = ".sheet .ctx:visible";
+    await page.locator(root).waitFor();
+    await page.locator(`${root} [role=tab]`).filter({ hasText: copy.outline }).click();
+  } else {
+    if ((await page.locator("#context .ctx:visible").count()) === 0) await toggle.click();
+    await page.locator("#context .ctx").waitFor();
+    await page.locator("#context .ctx [role=tab]").filter({ hasText: copy.outline }).click();
+  }
+}
+
+async function openDocumentLinkDialog(page, copy) {
+  const editor = page.locator("#blocks .milkdown .editor").first();
+  await editor.waitFor();
+  await editor.locator("p").last().click();
+  await page.keyboard.press("End");
+  await page.keyboard.press("Enter");
+  await page.keyboard.type("/");
+  await page.waitForSelector(".block-command-option");
+  await page
+    .locator(".block-command-option")
+    .filter({ hasText: copy.docLinkOption })
+    .first()
+    .click();
+  await page.locator(".doc-link-dialog .move-panel input").waitFor();
+  return page.locator(".doc-link-dialog");
+}
+
+async function selectTargetInSectionPicker(dialog, copy, title) {
+  await dialog.locator(".move-panel input").fill(title);
+  await dialog.locator(".move-target").filter({ hasText: title }).first().click();
+}
+
+function requestCount(state, predicate) {
+  return state.requests.filter(predicate).length;
+}
+
+async function assertHorizontalBounds(page, selector, containerSelector, width) {
+  const result = await page.evaluate(
+    ({ selector: sel, containerSelector: containerSel, viewportWidth: viewport }) => {
+      const element = document.querySelector(sel.replaceAll(":visible", ""));
+      const container = document.querySelector(containerSel.replaceAll(":visible", ""));
+      if (!element || !container) return { ok: false, reason: "missing element or container" };
+      const rect = element.getBoundingClientRect();
+      const containerRect = container.getBoundingClientRect();
+      const scroll = container;
+      const buttons = [...element.querySelectorAll("button")].map((button) => {
+        const box = button.getBoundingClientRect();
+        return {
+          text: (button.getAttribute("aria-label") || button.textContent || "").slice(0, 40),
+          left: box.left,
+          right: box.right,
+          top: box.top,
+          bottom: box.bottom,
+        };
+      });
+      const overflowButtons = buttons.filter(
+        (box) =>
+          box.left < Math.max(0, containerRect.left) - 1 ||
+          box.right > Math.min(viewport, containerRect.right) + 1 ||
+          box.left < -1 ||
+          box.right > viewport + 1,
+      );
+      return {
+        ok:
+          rect.left >= -1 &&
+          rect.right <= viewport + 1 &&
+          rect.left >= containerRect.left - 1 &&
+          rect.right <= containerRect.right + 1 &&
+          scroll.scrollWidth <= scroll.clientWidth + 1 &&
+          overflowButtons.length === 0,
+        rect: { left: rect.left, right: rect.right },
+        containerRect: { left: containerRect.left, right: containerRect.right },
+        scrollWidth: scroll.scrollWidth,
+        clientWidth: scroll.clientWidth,
+        overflowButtons,
+      };
+    },
+    { selector, containerSelector, viewportWidth: width },
+  );
+  assert.ok(result.ok, `${selector} horizontal bounds: ${JSON.stringify(result)}`);
+}
+
+async function main() {
+  const browser = await chromium.launch({ headless: true });
+  try {
+    await scenario(
+      "default-off 404 hides section backlinks and section picker controls seamlessly",
+      async () => {
+        await withPage(
+          browser,
+          {
+            width: 1440,
+            lang: "en",
+            noteId: EDITOR,
+            setupSection(state) {
+              state.gateDisabled = true;
+            },
+          },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) =>
+                    req.method === "GET" && req.path === `/api/notes/${EDITOR}/section-backlinks`,
+                ) === 1,
+              "section backlinks 404 request",
+            );
+            await page.waitForTimeout(120);
+            assert.equal(await page.locator(`${contextRoot} .section-backlinks`).count(), 0);
+            assert.equal(await page.getByText(copy.sectionBacklinksTitle).count(), 0);
+
+            const dialog = await openDocumentLinkDialog(page, copy);
+            await dialog.getByRole("button", { name: copy.chooseSection, exact: true }).click();
+            await selectTargetInSectionPicker(dialog, copy, "Target page");
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) => req.method === "GET" && req.path === `/api/notes/${TARGET}/headings`,
+                ) === 1,
+              "headings 404 request",
+            );
+            await waitForCondition(
+              async () =>
+                (await dialog.locator(".section-picker").count()) === 0 &&
+                (await dialog.locator(".section-mode-switch").count()) === 0,
+              "section controls hidden after 404",
+            );
+            assert.equal(await dialog.locator(".section-heading-list").count(), 0);
+            assert.ok(await dialog.locator(".move-panel input").isVisible());
+            assert.equal(
+              requestCount(
+                state,
+                (req) => req.method === "POST" && req.path.endsWith("/section-links"),
+              ),
+              0,
+            );
+            await page.keyboard.press("Escape");
+            await page.locator(".doc-link-dialog").waitFor({ state: "detached" });
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "section picker handles 202 pending, retry, literal titles, live/static create, 409 refresh and 410 retired feedback",
+      async () => {
+        await withPage(
+          browser,
+          {
+            width: 1440,
+            lang: "en",
+            noteId: EDITOR,
+            setupSection(state) {
+              state.headingsPending = 1;
+            },
+          },
+          async ({ page, state, copy }) => {
+            const dialog = await openDocumentLinkDialog(page, copy);
+            await dialog.getByRole("button", { name: copy.chooseSection, exact: true }).click();
+            await selectTargetInSectionPicker(dialog, copy, "Target page");
+            await waitForCondition(
+              async () =>
+                (await dialog.locator(".section-picker-status").textContent()) ===
+                copy.pendingHeading,
+              "pending heading status",
+            );
+            assert.equal(
+              requestCount(
+                state,
+                (req) => req.method === "GET" && req.path === `/api/notes/${TARGET}/headings`,
+              ),
+              1,
+            );
+            await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
+            await dialog.locator(".section-heading-option").first().waitFor();
+            assert.equal(
+              await dialog.locator(".section-heading-option").count(),
+              catalog.list.length,
+            );
+            assert.equal(await dialog.locator(".section-heading-list img").count(), 0);
+            assert.equal(await page.evaluate(() => window.__headingXss ?? null), null);
+            const headingTexts = await dialog.locator(".section-heading-option").allTextContents();
+            assert.equal(headingTexts[1], "Alpha");
+            assert.equal(headingTexts.at(-1), XSS_HEADING);
+            assert.equal(
+              requestCount(
+                state,
+                (req) => req.method === "GET" && req.path === `/api/notes/${TARGET}/headings`,
+              ),
+              2,
+            );
+            await dialog.locator(".section-heading-option").filter({ hasText: "Beta" }).click();
+            assert.equal(await dialog.getByLabel(copy.liveTitle).isChecked(), true);
+            await dialog.getByRole("button", { name: copy.createSectionLink, exact: true }).click();
+            await dialog.getByText(copy.created, { exact: true }).waitFor();
+            const postRequests = state.requests.filter(
+              (req) => req.method === "POST" && req.path === `/api/notes/${EDITOR}/section-links`,
+            );
+            assert.equal(postRequests.length, 1);
+            assert.deepEqual(postRequests[0].body, {
+              expected_source_rev: 6,
+              target_note_id: TARGET,
+              target_anchor_id: ANCHORS.beta,
+              expected_target_rev: 4,
+              label_mode: "live",
+            });
+            assert.equal("caption" in postRequests[0].body, false);
+            assert.equal(postRequests[0].headers["x-csrf"], "fixture");
+            assert.equal(postRequests[0].headers["x-workspace-id"], "w");
+            assert.equal(postRequests[0].headers["content-type"], "application/json");
+            await waitForCondition(
+              async () => (await page.locator("#toast").innerText()).includes(copy.created),
+              "creation toast",
+            );
+            await dialog
+              .locator(".section-picker-actions")
+              .getByRole("button", { name: copy.close, exact: true })
+              .click();
+            await page.locator(".doc-link-dialog").waitFor({ state: "detached" });
+
+            const staticDialog = await openDocumentLinkDialog(page, copy);
+            await staticDialog
+              .getByRole("button", { name: copy.chooseSection, exact: true })
+              .click();
+            await selectTargetInSectionPicker(staticDialog, copy, "Target page");
+            await staticDialog.locator(".section-heading-option").first().waitFor();
+            await staticDialog
+              .locator(".section-heading-option")
+              .filter({ hasText: "Deep" })
+              .click();
+            await staticDialog.getByLabel(copy.customCaption).check();
+            await staticDialog
+              .getByRole("textbox", { name: copy.captionLabel })
+              .fill("Custom caption text");
+            await staticDialog
+              .getByRole("button", { name: copy.createSectionLink, exact: true })
+              .click();
+            await staticDialog.getByText(copy.created, { exact: true }).waitFor();
+            const staticPost = state.requests
+              .filter(
+                (req) => req.method === "POST" && req.path === `/api/notes/${EDITOR}/section-links`,
+              )
+              .at(-1);
+            assert.deepEqual(staticPost.body, {
+              expected_source_rev: 6,
+              target_note_id: TARGET,
+              target_anchor_id: ANCHORS.deep,
+              expected_target_rev: 4,
+              label_mode: "static",
+              caption: "Custom caption text",
+            });
+            await staticDialog
+              .locator(".section-picker-actions")
+              .getByRole("button", { name: copy.close, exact: true })
+              .click();
+            await page.locator(".doc-link-dialog").waitFor({ state: "detached" });
+
+            const conflictDialog = await openDocumentLinkDialog(page, copy);
+            await conflictDialog
+              .getByRole("button", { name: copy.chooseSection, exact: true })
+              .click();
+            await selectTargetInSectionPicker(conflictDialog, copy, "Target page");
+            await conflictDialog.locator(".section-heading-option").first().waitFor();
+            await conflictDialog
+              .locator(".section-heading-option")
+              .filter({ hasText: "Beta" })
+              .click();
+            state.postStatus = 409;
+            const beforeConflict = requestCount(
+              state,
+              (req) => req.method === "POST" && req.path === `/api/notes/${EDITOR}/section-links`,
+            );
+            await conflictDialog
+              .getByRole("button", { name: copy.createSectionLink, exact: true })
+              .click();
+            await conflictDialog.getByRole("alert").filter({ hasText: copy.conflict }).waitFor();
+            assert.equal(
+              await conflictDialog
+                .locator(".section-heading-option")
+                .filter({ hasText: "Beta" })
+                .getAttribute("aria-pressed"),
+              "true",
+            );
+            await page.waitForTimeout(250);
+            assert.equal(
+              requestCount(
+                state,
+                (req) => req.method === "POST" && req.path === `/api/notes/${EDITOR}/section-links`,
+              ),
+              beforeConflict + 1,
+            );
+            const headingsBeforeRefresh = requestCount(
+              state,
+              (req) => req.method === "GET" && req.path === `/api/notes/${TARGET}/headings`,
+            );
+            state.postStatus = null;
+            await conflictDialog.getByRole("button", { name: copy.refresh, exact: true }).click();
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) => req.method === "GET" && req.path === `/api/notes/${TARGET}/headings`,
+                ) > headingsBeforeRefresh,
+              "heading refresh after conflict",
+            );
+            await conflictDialog.locator(".section-heading-option").first().waitFor();
+            assert.equal(
+              await conflictDialog
+                .locator(".section-heading-option")
+                .filter({ hasText: "Beta" })
+                .getAttribute("aria-pressed"),
+              "true",
+            );
+            assert.equal(await conflictDialog.locator(".section-feedback[role=alert]").count(), 0);
+            await conflictDialog
+              .getByRole("button", { name: copy.createSectionLink, exact: true })
+              .click();
+            await conflictDialog.getByText(copy.created, { exact: true }).waitFor();
+            assert.equal(
+              requestCount(
+                state,
+                (req) => req.method === "POST" && req.path === `/api/notes/${EDITOR}/section-links`,
+              ),
+              beforeConflict + 2,
+            );
+            await conflictDialog
+              .locator(".section-picker-actions")
+              .getByRole("button", { name: copy.close, exact: true })
+              .click();
+            await page.locator(".doc-link-dialog").waitFor({ state: "detached" });
+
+            const retiredDialog = await openDocumentLinkDialog(page, copy);
+            await retiredDialog
+              .getByRole("button", { name: copy.chooseSection, exact: true })
+              .click();
+            await selectTargetInSectionPicker(retiredDialog, copy, "Target page");
+            await retiredDialog.locator(".section-heading-option").first().waitFor();
+            await retiredDialog
+              .locator(".section-heading-option")
+              .filter({ hasText: "Beta" })
+              .click();
+            state.postStatus = 410;
+            await retiredDialog
+              .getByRole("button", { name: copy.createSectionLink, exact: true })
+              .click();
+            await retiredDialog
+              .getByRole("alert")
+              .filter({ hasText: copy.retiredTarget })
+              .waitFor();
+            assert.equal(await retiredDialog.locator(".section-heading-list").count(), 0);
+            state.postStatus = 403;
+            await retiredDialog
+              .locator(".section-picker-actions")
+              .getByRole("button", { name: copy.back, exact: true })
+              .click();
+            await retiredDialog.locator(".move-panel input").waitFor();
+            await selectTargetInSectionPicker(retiredDialog, copy, "Target page");
+            await retiredDialog.locator(".section-heading-option").first().waitFor();
+            await retiredDialog
+              .locator(".section-heading-option")
+              .filter({ hasText: "Beta" })
+              .click();
+            await retiredDialog
+              .getByRole("button", { name: copy.createSectionLink, exact: true })
+              .click();
+            await retiredDialog.getByRole("alert").filter({ hasText: copy.revoked }).waitFor();
+            state.postStatus = null;
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "deep section anchor resolves via GET and includes Unicode byte offsets",
+      async () => {
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET, anchor: ANCHORS.literal },
+          async ({ page, state }) => {
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) =>
+                    req.method === "GET" &&
+                    req.path === `/api/notes/${TARGET}/headings/${ANCHORS.literal}`,
+                ) === 1,
+              "resolver request",
+              8000,
+            );
+            await page.locator("#blocks .milkdown .editor").first().waitFor();
+            await waitForCondition(
+              async () =>
+                await page.evaluate(() => {
+                  const headings = [...document.querySelectorAll("#blocks .milkdown .editor h2")];
+                  return headings.some(
+                    (heading) =>
+                      heading.textContent?.trim() === "Literal" &&
+                      heading.getClientRects().length > 0,
+                  );
+                }),
+              "literal heading visible outside viewport",
+            );
+            const scrollTop = await page
+              .locator("#main .scroll")
+              .evaluate((node) => node.scrollTop);
+            assert.ok(scrollTop > 0, `expected deep anchor scroll, got ${scrollTop}`);
+            assert.equal(await page.locator("#blocks .milkdown .editor img").count(), 0);
+            assert.equal(await page.locator(".doc-link-dialog").count(), 0);
+            assert.equal(await page.locator(".section-repair-dialog").count(), 0);
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "section backlinks group in document order, paginate by cursor, remain literal and clear on denial or note switch",
+      async () => {
+        await withPage(
+          browser,
+          {
+            width: 1440,
+            lang: "en",
+            noteId: TARGET,
+            setupSection(state) {
+              state.summaryPending = 1;
+              state.pageSize = 1;
+            },
+          },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-backlinks`).waitFor();
+            await page.locator(`${contextRoot} .section-picker-status`).waitFor();
+            assert.equal(
+              await page.locator(`${contextRoot} .section-picker-status`).textContent(),
+              copy.pending,
+            );
+            assert.equal(
+              requestCount(
+                state,
+                (req) =>
+                  req.method === "GET" && req.path === `/api/notes/${TARGET}/section-backlinks`,
+              ),
+              1,
+            );
+            await page.getByRole("button", { name: copy.retry, exact: true }).click();
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const groupIds = await page
+              .locator(`${contextRoot} .section-group`)
+              .evaluateAll((nodes) => nodes.map((node) => node.dataset.sectionGroup));
+            assert.deepEqual(groupIds, [
+              ANCHORS.alpha,
+              ANCHORS.deep,
+              ANCHORS.ambiguous,
+              ANCHORS.deleted,
+            ]);
+            const alphaGroup = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.alpha}"]`,
+            );
+            assert.ok(
+              (await alphaGroup.locator(".section-group-meta").innerText()).includes(
+                copy.sourcePages(3),
+              ),
+            );
+            await alphaGroup.locator(".section-group-toggle").click();
+            await alphaGroup.locator(".section-entry").first().waitFor();
+            assert.equal(await alphaGroup.locator(".section-entry").count(), 1);
+            assert.equal(await alphaGroup.locator(".section-entry img").count(), 0);
+            assert.equal(await page.evaluate(() => window.__entryXss ?? null), null);
+            assert.equal(
+              await alphaGroup.locator(".section-entry b").first().textContent(),
+              XSS_SOURCE,
+            );
+            const pageRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "GET" &&
+                  req.path === `/api/notes/${TARGET}/section-backlinks` &&
+                  req.query.anchor === ANCHORS.alpha,
+              );
+            assert.equal(pageRequests().length, 1);
+            assert.equal(pageRequests()[0].query.limit, "50");
+            await alphaGroup.getByRole("button", { name: copy.loadMore, exact: true }).click();
+            await waitForCondition(
+              async () => (await alphaGroup.locator(".section-entry").count()) === 2,
+              "second page",
+            );
+            assert.equal(pageRequests().length, 2);
+            assert.equal(pageRequests()[1].query.cursor, `cursor-${ANCHORS.alpha}-1`);
+            const secondEntry = alphaGroup.locator(".section-entry").nth(1);
+            assert.equal(await secondEntry.locator("img").count(), 0);
+            assert.equal(await page.evaluate(() => window.__captionXss ?? null), null);
+            assert.ok((await secondEntry.innerText()).includes(XSS_CAPTION));
+            state.cursorConflictOnce = true;
+            await alphaGroup.getByRole("button", { name: copy.loadMore, exact: true }).click();
+            await waitForCondition(
+              async () => (await alphaGroup.locator(".section-panel-note").count()) > 0,
+              "cursor conflict refresh notice",
+            );
+            const afterConflict = pageRequests();
+            assert.equal(afterConflict.length, 4);
+            assert.ok(afterConflict[2].query.cursor);
+            assert.equal(afterConflict[3].query.cursor, undefined);
+            await waitForCondition(
+              async () => (await alphaGroup.locator(".section-entry").count()) === 1,
+              "cursor reset to first page",
+            );
+            assert.ok((await alphaGroup.innerText()).includes(copy.refreshChanged));
+            assert.equal(afterConflict[3].query.cursor, undefined);
+            await alphaGroup.getByRole("button", { name: copy.loadMore, exact: true }).click();
+            await waitForCondition(
+              async () => (await alphaGroup.locator(".section-entry").count()) === 2,
+              "second page after conflict",
+            );
+            await alphaGroup.getByRole("button", { name: copy.loadMore, exact: true }).click();
+            await waitForCondition(
+              async () => (await alphaGroup.locator(".section-entry").count()) === 3,
+              "third page",
+            );
+            assert.equal(await alphaGroup.locator(".section-load-more").count(), 0);
+
+            state.summaryStatus = 403;
+            await openOutline(page, 1440, copy);
+            await openConnections(page, 1440, copy);
+            await page.waitForTimeout(200);
+            assert.equal(await page.locator(`${contextRoot} .section-backlinks`).count(), 0);
+            assert.ok(
+              !(await page.locator(`${contextRoot}`).innerText()).includes(
+                copy.sectionBacklinksTitle,
+              ),
+            );
+            state.summaryStatus = 200;
+            await openOutline(page, 1440, copy);
+            await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            state.pageStatus = 403;
+            await page
+              .locator(
+                `${contextRoot} .section-group[data-section-group="${ANCHORS.alpha}"] .section-group-toggle`,
+              )
+              .click();
+            await waitForCondition(
+              async () => (await page.locator(`${contextRoot} .section-backlinks`).count()) === 0,
+              "group 403 clears panel",
+            );
+            assert.ok(
+              !(await page.locator(`${contextRoot}`).innerText()).includes(
+                copy.sectionBacklinksTitle,
+              ),
+            );
+            state.pageStatus = 404;
+            await openOutline(page, 1440, copy);
+            await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            await page
+              .locator(
+                `${contextRoot} .section-group[data-section-group="${ANCHORS.alpha}"] .section-group-toggle`,
+              )
+              .click();
+            await waitForCondition(
+              async () => (await page.locator(`${contextRoot} .section-backlinks`).count()) === 0,
+              "group 404 clears panel",
+            );
+            assert.ok(!(await page.locator(`${contextRoot}`).innerText()).includes(XSS_SOURCE));
+            state.pageStatus = 200;
+            await openOutline(page, 1440, copy);
+            await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            state.summaryStatus = 401;
+            await openOutline(page, 1440, copy);
+            await openConnections(page, 1440, copy);
+            await waitForCondition(
+              async () => (await page.locator("#note-title").count()) === 0,
+              "401 clears context",
+            );
+            assert.equal(await page.locator(".section-backlinks").count(), 0);
+            assert.ok(
+              !(await page.locator("body").innerText()).includes(copy.sectionBacklinksTitle),
+            );
+          },
+        );
+        await withPage(
+          browser,
+          {
+            width: 1440,
+            lang: "en",
+            noteId: TARGET,
+            setupSection(state) {
+              state.holdNextSummary = true;
+            },
+          },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await waitForCondition(() => state.heldSummary.length === 1, "held summary request");
+            await page.locator(`.tree .doc[data-note-id="${OTHER}"] .page-name`).click();
+            await page.locator("#note-title").waitFor();
+            await waitForCondition(
+              async () => (await page.locator("#note-title").inputValue()) === "Other page",
+              "note switch",
+            );
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) =>
+                    req.method === "GET" && req.path === `/api/notes/${OTHER}/section-backlinks`,
+                ) === 1,
+              "other note summary request",
+            );
+            const release = state.heldSummary.shift();
+            assert.ok(release);
+            await release();
+            await page.waitForTimeout(200);
+            assert.ok(!(await page.locator(`${contextRoot}`).innerText()).includes(XSS_SOURCE));
+            assert.ok(
+              !(await page.locator(`${contextRoot}`).innerText()).includes(copy.sourcePages(3)),
+            );
+            assert.equal(await page.locator(`${contextRoot} .section-group`).count(), 0);
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "repair sheet retargets deleted anchor with 409 preservation, refresh and sibling isolation",
+      async () => {
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const group = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            await group.locator(".section-group-toggle").click();
+            await group.locator(".section-entry").first().waitFor();
+            assert.equal(await group.locator(".section-entry").count(), 2);
+            await group.locator(".section-repair-button").first().click();
+            const dialog = page.locator(".section-repair-dialog");
+            await dialog.waitFor();
+            await dialog.locator(".section-repair-anchor").first().waitFor();
+            assert.ok(
+              (await dialog.locator(".section-repair-old").innerText()).includes(copy.deletedState),
+            );
+            assert.ok(
+              (await dialog.locator(".section-repair-old").innerText()).includes(XSS_SOURCE),
+            );
+            assert.equal(await dialog.locator(".section-repair-old img").count(), 0);
+            const beta = dialog.locator(".section-repair-anchor").filter({ hasText: "Beta" });
+            await beta.click();
+            assert.equal(await beta.getAttribute("aria-pressed"), "true");
+            state.patchStatus = 409;
+            const patchRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "PATCH" &&
+                  req.path === `/api/notes/${SOURCE_A}/section-links/${LINKS.deletedA}`,
+              );
+            await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
+            await dialog.getByRole("alert").filter({ hasText: copy.conflict }).waitFor();
+            assert.equal(patchRequests().length, 1);
+            assert.equal(await beta.getAttribute("aria-pressed"), "true");
+            assert.equal(await dialog.locator(".section-repair-headings").count(), 1);
+            await page.waitForTimeout(250);
+            assert.equal(patchRequests().length, 1);
+            state.patchStatus = null;
+            await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
+            await waitForCondition(
+              async () =>
+                (await dialog.locator(".section-repair-headings").count()) === 1 &&
+                (await dialog.getByRole("alert").count()) === 0,
+              "repair refresh clears conflict",
+            );
+            const betaAfterRefresh = dialog
+              .locator(".section-repair-anchor")
+              .filter({ hasText: "Beta" });
+            assert.equal(await betaAfterRefresh.getAttribute("aria-pressed"), "true");
+            await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
+            await dialog.waitFor({ state: "hidden" });
+            assert.equal(patchRequests().length, 2);
+            assert.deepEqual(patchRequests()[1].body, {
+              expected_source_rev: 2,
+              target_note_id: TARGET,
+              target_anchor_id: ANCHORS.beta,
+              expected_target_rev: 4,
+              label_mode: "live",
+              expected_old_target_rev: 4,
+              expected_link_version: 1,
+            });
+            assert.equal(patchRequests()[1].headers["x-csrf"], "fixture");
+            assert.equal(patchRequests()[1].headers["content-type"], "application/json");
+            const sibling = state.links.find((item) => item.id === LINKS.deletedC);
+            assert.equal(sibling?.target_anchor_id, ANCHORS.deleted);
+            assert.equal(sibling?.version, 4);
+            const retargeted = state.links.find((item) => item.id === LINKS.deletedA);
+            assert.equal(retargeted?.target_anchor_id, ANCHORS.beta);
+            assert.equal(retargeted?.version, 2);
+            await waitForCondition(
+              async () =>
+                (await page
+                  .locator(`${contextRoot} .section-group[data-section-group="${ANCHORS.beta}"]`)
+                  .count()) === 1,
+              "retargeted live group appears",
+            );
+            const retiredGroup = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            assert.ok(
+              (await retiredGroup.locator(".section-group-meta").innerText()).includes(
+                copy.sourcePages(1),
+              ),
+            );
+            await retiredGroup.locator(".section-group-toggle").click();
+            await retiredGroup.locator(".section-entry").first().waitFor();
+            assert.equal(await retiredGroup.locator(".section-entry").count(), 1);
+            assert.ok((await retiredGroup.innerText()).includes("Third source"));
+            assert.ok((await page.locator("#toast").innerText()).includes(copy.repairRetargeted));
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "repair sheet removes ambiguous binding alone and 404 revokes clears sensitive state",
+      async () => {
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const group = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.ambiguous}"]`,
+            );
+            await group.locator(".section-group-toggle").click();
+            await group.locator(".section-entry").first().waitFor();
+            await group.locator(".section-repair-button").first().click();
+            const dialog = page.locator(".section-repair-dialog");
+            await dialog.waitFor();
+            await dialog.locator(".section-repair-anchor").first().waitFor();
+            assert.ok(
+              (await dialog.locator(".section-repair-old").innerText()).includes(
+                copy.ambiguousState,
+              ),
+            );
+            await dialog.getByRole("button", { name: copy.remove, exact: true }).click();
+            const deleteRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "DELETE" &&
+                  req.path === `/api/notes/${SOURCE_A}/section-links/${LINKS.ambiguousA}`,
+              );
+            assert.equal(deleteRequests().length, 0);
+            await dialog.getByRole("button", { name: copy.confirmRemove, exact: true }).click();
+            await dialog.waitFor({ state: "hidden" });
+            assert.equal(deleteRequests().length, 1);
+            assert.deepEqual(deleteRequests()[0].body, {
+              expected_source_rev: 2,
+              expected_old_target_rev: 4,
+              expected_link_version: 2,
+            });
+            assert.equal(deleteRequests()[0].headers["x-csrf"], "fixture");
+            assert.equal(deleteRequests()[0].headers["content-type"], "application/json");
+            const sibling = state.links.find((item) => item.id === LINKS.ambiguousB);
+            assert.equal(sibling?.target_anchor_id, ANCHORS.ambiguous);
+            assert.equal(sibling?.version, 1);
+            assert.equal(
+              state.links.some((item) => item.id === LINKS.ambiguousA),
+              false,
+            );
+            await waitForCondition(
+              async () =>
+                (
+                  await page
+                    .locator(
+                      `${contextRoot} .section-group[data-section-group="${ANCHORS.ambiguous}"] .section-group-meta`,
+                    )
+                    .innerText()
+                ).includes(copy.sourcePages(1)),
+              "ambiguous group updates to sibling only",
+            );
+            const remainingGroup = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.ambiguous}"]`,
+            );
+            await remainingGroup.locator(".section-group-toggle").click();
+            await remainingGroup.locator(".section-entry").first().waitFor();
+            assert.equal(await remainingGroup.locator(".section-entry").count(), 1);
+            assert.equal(
+              await remainingGroup.locator(".section-entry b").first().textContent(),
+              "Second source",
+            );
+            assert.ok((await page.locator("#toast").innerText()).includes(copy.repairRemoved));
+
+            const deletedGroup = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            await deletedGroup.locator(".section-group-toggle").click();
+            await deletedGroup.locator(".section-entry").first().waitFor();
+            await deletedGroup.locator(".section-repair-button").first().click();
+            await dialog.waitFor();
+            await dialog.locator(".section-repair-anchor").first().waitFor();
+            assert.ok((await dialog.innerText()).includes(XSS_SOURCE));
+            await dialog.locator(".section-repair-anchor").filter({ hasText: "Beta" }).click();
+            state.patchStatus = 404;
+            await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
+            await dialog.waitFor({ state: "detached" });
+            await waitForCondition(
+              async () => (await page.locator(`${contextRoot} .section-backlinks`).count()) === 0,
+              "revoked target clears panel",
+            );
+            assert.ok(!(await page.locator(`${contextRoot}`).innerText()).includes(XSS_SOURCE));
+            assert.ok(
+              !(await page.locator(`${contextRoot}`).innerText()).includes(copy.deletedState),
+            );
+            state.patchStatus = null;
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "jump to live section anchor expands folded heading and restores visible target",
+      async () => {
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET },
+          async ({ page, state, copy }) => {
+            await page.locator("#blocks .milkdown .editor h3").first().waitFor();
+            await openOutline(page, 1440, copy);
+            await page.locator("#context .toc [aria-label='Collapse Alpha']").click();
+            await waitForCondition(
+              async () =>
+                await page.evaluate(() => {
+                  const headings = [...document.querySelectorAll("#blocks .milkdown .editor h3")];
+                  return headings.some(
+                    (heading) =>
+                      heading.textContent?.trim() === "Deep" &&
+                      heading.getClientRects().length === 0,
+                  );
+                }),
+              "deep heading folded",
+            );
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const deepGroup = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deep}"]`,
+            );
+            await deepGroup.locator(".section-jump-link").click();
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) =>
+                    req.method === "GET" &&
+                    req.path === `/api/notes/${TARGET}/headings/${ANCHORS.deep}`,
+                ) === 1,
+              "jump resolver request",
+            );
+            await waitForCondition(
+              async () =>
+                await page.evaluate(() => {
+                  const headings = [...document.querySelectorAll("#blocks .milkdown .editor h3")];
+                  return headings.some(
+                    (heading) =>
+                      heading.textContent?.trim() === "Deep" && heading.getClientRects().length > 0,
+                  );
+                }),
+              "deep heading revealed after jump",
+            );
+            assert.equal(
+              await page.evaluate(() => {
+                const headings = [...document.querySelectorAll("#blocks .milkdown .editor h3")];
+                return headings.some(
+                  (heading) =>
+                    heading.textContent?.trim() === "Deep" && heading.getClientRects().length > 0,
+                );
+              }),
+              true,
+            );
+          },
+        );
+      },
+    );
+
+    for (const width of [1440, 390]) {
+      for (const theme of ["light", "dark"]) {
+        for (const lang of ["en", "ko"]) {
+          await scenario(
+            `${width} ${theme} ${lang} repair sheet bounds, touch targets, Escape focus and literal copy`,
+            async () => {
+              await withPage(
+                browser,
+                { width, theme, lang, noteId: TARGET },
+                async ({ page, copy, height }) => {
+                  const contextRoot = await openConnections(page, width, copy);
+                  await page.locator(`${contextRoot} .section-group`).first().waitFor();
+                  await assertHorizontalBounds(
+                    page,
+                    `${contextRoot} .section-backlinks`,
+                    contextRoot,
+                    width,
+                  );
+                  const group = page.locator(
+                    `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+                  );
+                  await group.locator(".section-group-toggle").click();
+                  await group.locator(".section-entry").first().waitFor();
+                  await assertHorizontalBounds(
+                    page,
+                    `${contextRoot} .section-backlinks`,
+                    contextRoot,
+                    width,
+                  );
+                  if (width === 390) {
+                    for (const selector of [
+                      `${contextRoot} .section-group-toggle`,
+                      `${contextRoot} .section-repair-button`,
+                    ]) {
+                      const heights = await page
+                        .locator(selector)
+                        .evaluateAll((nodes) =>
+                          nodes.map((node) => node.getBoundingClientRect().height),
+                        );
+                      assert.ok(heights.length > 0);
+                      assert.ok(
+                        heights.every((value) => value >= 44),
+                        `${selector} touch target ${heights}`,
+                      );
+                    }
+                  }
+                  const opener = group.locator(".section-repair-button").first();
+                  await opener.click();
+                  const dialog = page.locator(".section-repair-dialog");
+                  await dialog.waitFor();
+                  await dialog.locator(".section-repair-anchor").first().waitFor();
+                  assert.ok((await dialog.innerText()).includes(copy.repairTitle));
+                  assert.ok(
+                    (await dialog.locator(".section-repair-old").innerText()).includes(
+                      copy.deletedState,
+                    ),
+                  );
+                  assert.equal(await dialog.locator(".section-repair-old img").count(), 0);
+                  const bounds = await page.evaluate(() => {
+                    const content = document.querySelector(".section-repair-dialog");
+                    const body = document.querySelector(".section-repair-body");
+                    if (!content || !body) return null;
+                    const rect = content.getBoundingClientRect();
+                    const bodyRect = body.getBoundingClientRect();
+                    const buttons = [...content.querySelectorAll("button")].map((button) => {
+                      const box = button.getBoundingClientRect();
+                      return {
+                        text: button.textContent?.slice(0, 30),
+                        left: box.left,
+                        right: box.right,
+                      };
+                    });
+                    return {
+                      viewportWidth: innerWidth,
+                      viewportHeight: innerHeight,
+                      rect: {
+                        left: rect.left,
+                        right: rect.right,
+                        top: rect.top,
+                        bottom: rect.bottom,
+                      },
+                      bodyRect: { left: bodyRect.left, right: bodyRect.right },
+                      scrollWidth: body.scrollWidth,
+                      clientWidth: body.clientWidth,
+                      overflow: buttons.filter(
+                        (box) =>
+                          box.left < Math.max(0, bodyRect.left) - 1 ||
+                          box.right > Math.min(innerWidth, bodyRect.right) + 1 ||
+                          box.left < -1 ||
+                          box.right > innerWidth + 1,
+                      ),
+                    };
+                  });
+                  assert.ok(bounds, "repair dialog measurable");
+                  assert.ok(
+                    bounds.rect.left >= -1 && bounds.rect.right <= width + 1,
+                    JSON.stringify(bounds),
+                  );
+                  assert.ok(
+                    bounds.rect.top >= -1 && bounds.rect.bottom <= height + 1,
+                    JSON.stringify(bounds),
+                  );
+                  assert.ok(bounds.scrollWidth <= bounds.clientWidth + 1, JSON.stringify(bounds));
+                  assert.deepEqual(bounds.overflow, []);
+                  if (width === 390) {
+                    const heights = await dialog
+                      .locator("button")
+                      .evaluateAll((nodes) =>
+                        nodes.map((node) => node.getBoundingClientRect().height),
+                      );
+                    assert.ok(heights.length > 0);
+                    assert.ok(
+                      heights.every((value) => value >= 44),
+                      `repair button touch targets ${heights}`,
+                    );
+                  }
+                  await page.evaluate(() => {
+                    const button = document.querySelector(".section-repair-button");
+                    window.__repairOpener = button;
+                  });
+                  await page.keyboard.press("Escape");
+                  await dialog.waitFor({ state: "detached" });
+                  await page.waitForTimeout(200);
+                  const focusState = await page.evaluate(() => ({
+                    ok:
+                      window.__repairOpener === document.activeElement &&
+                      window.__repairOpener?.isConnected === true,
+                    active: document.activeElement?.className,
+                    tag: document.activeElement?.tagName,
+                    openerConnected: window.__repairOpener?.isConnected,
+                    openerClass: window.__repairOpener?.className,
+                  }));
+                  assert.equal(
+                    focusState.ok,
+                    true,
+                    `Escape restores focus to repair opener ${JSON.stringify(focusState)}`,
+                  );
+                  await page.screenshot({
+                    path: `${outputDir}/${width}-${theme}-${lang}.png`,
+                  });
+                },
+              );
+            },
+          );
+        }
+      }
+    }
+
+    await scenario(
+      "section picker layout stays within desktop and mobile bounds in both themes and locales",
+      async () => {
+        const cases = [
+          { width: 1440, theme: "light", lang: "en" },
+          { width: 1440, theme: "dark", lang: "ko" },
+          { width: 390, theme: "dark", lang: "en" },
+          { width: 390, theme: "light", lang: "ko" },
+        ];
+        for (const entry of cases) {
+          await withPage(
+            browser,
+            { width: entry.width, theme: entry.theme, lang: entry.lang, noteId: EDITOR },
+            async ({ page, copy }) => {
+              const dialog = await openDocumentLinkDialog(page, copy);
+              await dialog.getByRole("button", { name: copy.chooseSection, exact: true }).click();
+              await selectTargetInSectionPicker(dialog, copy, "Target page");
+              await dialog.locator(".section-heading-option").first().waitFor();
+              await dialog.locator(".section-heading-option").filter({ hasText: "Beta" }).click();
+              const bounds = await page.evaluate(() => {
+                const content = document.querySelector(".doc-link-dialog");
+                if (!content) return null;
+                const rect = content.getBoundingClientRect();
+                const buttons = [...content.querySelectorAll("button")].map((button) => {
+                  const box = button.getBoundingClientRect();
+                  return {
+                    text: button.textContent?.trim().slice(0, 30),
+                    left: box.left,
+                    right: box.right,
+                  };
+                });
+                return {
+                  rect: { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom },
+                  overflow: buttons.filter(
+                    (box) =>
+                      box.left < Math.max(0, rect.left) - 1 ||
+                      box.right > Math.min(innerWidth, rect.right) + 1 ||
+                      box.left < -1 ||
+                      box.right > innerWidth + 1,
+                  ),
+                };
+              });
+              assert.ok(bounds);
+              assert.ok(
+                bounds.rect.left >= -1 && bounds.rect.right <= entry.width + 1,
+                JSON.stringify(bounds),
+              );
+              const height = entry.width === 390 ? 844 : 900;
+              assert.ok(
+                bounds.rect.top >= -1 && bounds.rect.bottom <= height + 1,
+                JSON.stringify(bounds),
+              );
+              assert.deepEqual(bounds.overflow, []);
+              await page.keyboard.press("Escape");
+              await page.locator(".doc-link-dialog").waitFor({ state: "detached" });
+              await waitForCondition(
+                () => page.evaluate(() => Boolean(document.activeElement?.closest("#blocks"))),
+                "Escape restores editor focus from section picker",
+              );
+            },
+          );
+        }
+      },
+    );
+  } finally {
+    await browser.close();
+  }
+  const report = {
+    ...stats,
+    results,
+    exact_head_contract:
+      "Orca item 2211 (e29617): deterministic whole-line and section/subtree move tracking only; no sub-line free-text heuristics.",
+  };
+  writeFileSync(`${outputDir}/report.json`, JSON.stringify(report, null, 2));
+  console.log(JSON.stringify(report));
+  if (stats.failed > 0 || stats.uncaughtErrors > 0 || stats.unexpectedConsoleErrors > 0)
+    process.exitCode = 1;
+}
+
+await main();
