@@ -10,7 +10,6 @@ import {
   isSavedSearchDelete,
   isSavedSearchList,
   isSectionBacklinkGroupPage,
-  isSectionBacklinksPending,
   isSectionBacklinksSummary,
   isSectionLink,
   isSectionLinkDelete,
@@ -134,7 +133,7 @@ async function readSectionResponse(
   }
   if (route.kind === "backlinks" && method === "GET") {
     if (status === 202) {
-      if (!isSectionBacklinksPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+      if (!isHeadingPending(payload) || !sameSectionId(payload.note_id, route.noteId))
         throw unreadableSectionLinks();
       return payload;
     }
@@ -285,7 +284,12 @@ export function createHttpClient({
         } catch {
           throw unreadableSectionLinks();
         }
-        if (!isHeadingAnchorRetired(retired)) throw unreadableSectionLinks();
+        if (
+          !isHeadingAnchorRetired(retired) ||
+          !sameSectionId(retired.note_id, sectionRoute.noteId) ||
+          !sameSectionId(retired.anchor_id, sectionRoute.anchorId)
+        )
+          throw unreadableSectionLinks();
         return retired as never;
       }
       const payload: unknown = await response.json().catch(() => null);

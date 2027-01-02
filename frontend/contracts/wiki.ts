@@ -844,20 +844,15 @@ function isSectionPending(value: unknown): value is HeadingPending {
 export function isHeadingPending(value: unknown): value is HeadingPending {
   return isSectionPending(value);
 }
-export function isSectionBacklinksPending(value: unknown): value is HeadingPending {
-  return isSectionPending(value);
-}
 function isSectionLabelMode(value: unknown): value is SectionLinkLabelMode {
   return value === "live" || value === "static";
 }
 function isSectionCaptionPair(mode: unknown, caption: unknown, hasCaption: boolean): boolean {
   if (!isSectionLabelMode(mode)) return false;
   if (mode === "live") return hasCaption ? caption === null : true;
+  if (!hasCaption || typeof caption !== "string") return false;
   return (
-    typeof caption === "string" &&
-    caption.length > 0 &&
-    caption.length <= 500 &&
-    !caption.includes("\x00")
+    caption.trim().length > 0 && Array.from(caption).length <= 500 && !caption.includes("\x00")
   );
 }
 function isHeadingAnchorInfo(value: unknown): value is HeadingAnchorInfo {
@@ -942,9 +937,6 @@ export function isHeadingAnchorRetired(value: unknown): value is HeadingAnchorRe
     (value.state === "deleted" || value.state === "ambiguous") &&
     (value.retired_rev === null || isSectionPositiveInt(value.retired_rev))
   );
-}
-export function isHeadingAnchorResolution(value: unknown): value is HeadingAnchorResolution {
-  return isHeadingAnchorLive(value) || isHeadingAnchorRetired(value);
 }
 export function isSectionLink(value: unknown): value is SectionLink {
   if (!isSectionRecord(value)) return false;
@@ -1111,11 +1103,6 @@ export function isSectionBacklinkGroupPage(value: unknown): value is SectionBack
   return value.entries.every(
     (entry) => (entry as SectionBacklinkEntry).target_anchor_id === anchorId,
   );
-}
-export function isSectionBacklinksSummaryOrPage(
-  value: unknown,
-): value is SectionBacklinksSummary | SectionBacklinkGroupPage {
-  return isSectionBacklinksSummary(value) || isSectionBacklinkGroupPage(value);
 }
 export type AgentModelChoice =
   | { engine: "local" }

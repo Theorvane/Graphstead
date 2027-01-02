@@ -17,6 +17,7 @@ export const SECTION_LINKS_COPY = {
     captionLabel: "Caption",
     captionPlaceholder: "Short caption",
     captionRequired: "Enter a caption.",
+    captionTooLong: "Caption must be 500 characters or fewer.",
     createSectionLink: "Create section link",
     creating: "Creating…",
     created: "Section link created.",
@@ -65,6 +66,8 @@ export const SECTION_LINKS_COPY = {
     repairRetargeted: "Section link retargeted.",
     repairRemoved: "Section link removed.",
     repairLinkVersion: "Link version {{version}}",
+    repairStaleMoved: "This link already moved to another section. Close and reopen it to review.",
+    repairStaleGone: "This link no longer exists.",
     sourceRevision: "Source revision {{rev}}",
   },
   ko: {
@@ -84,6 +87,7 @@ export const SECTION_LINKS_COPY = {
     captionLabel: "캡션",
     captionPlaceholder: "짧은 캡션",
     captionRequired: "캡션을 입력하세요.",
+    captionTooLong: "캡션은 500자 이하여야 합니다.",
     createSectionLink: "섹션 링크 만들기",
     creating: "만드는 중…",
     created: "섹션 링크를 만들었습니다.",
@@ -132,6 +136,8 @@ export const SECTION_LINKS_COPY = {
     repairRetargeted: "섹션 링크 대상을 변경했습니다.",
     repairRemoved: "섹션 링크를 삭제했습니다.",
     repairLinkVersion: "링크 버전 {{version}}",
+    repairStaleMoved: "이 링크는 이미 다른 섹션으로 이동했습니다. 닫고 다시 열어 확인하세요.",
+    repairStaleGone: "이 링크는 더 이상 존재하지 않습니다.",
     sourceRevision: "원본 버전 {{rev}}",
   },
 } as const;

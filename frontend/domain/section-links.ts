@@ -1,9 +1,4 @@
 /** Pure rules for durable section links; no browser or server dependencies. */
-import { isCanonicalSectionUuid } from "../contracts/wiki.ts";
-
-export function isSectionAnchorId(value: unknown): value is string {
-  return isCanonicalSectionUuid(value);
-}
 
 /** Convert a server UTF-8 byte offset to a JavaScript UTF-16 string offset. */
 export function utf8ByteOffsetToStringOffset(raw: string, byteOffset: number): number {

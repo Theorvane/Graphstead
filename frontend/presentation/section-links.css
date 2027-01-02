@@ -438,6 +438,15 @@
     min-width: 44px;
   }
 
+  .section-label-choice label {
+    min-height: 44px;
+    align-items: center;
+  }
+
+  .section-caption-field {
+    min-height: 44px;
+  }
+
   .radix-content.dlg.section-repair-dialog {
     width: 100%;
     max-width: none;

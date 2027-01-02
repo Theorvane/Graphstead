@@ -491,6 +491,87 @@ test("section endpoints preserve 202 pending and 410 retired states strictly", a
       error.status === 502 &&
       error.code === "section_links_response_unreadable",
   );
+  for (const mismatched of [
+    {
+      note_id: SECTION_NOTE,
+      anchor_id: SECTION_ANCHOR,
+      state: "deleted",
+      retired_rev: 2,
+    },
+    {
+      note_id: SECTION_TARGET,
+      anchor_id: SECTION_ANCHOR_2,
+      state: "ambiguous",
+      retired_rev: 2,
+    },
+  ]) {
+    respond = () => new Response(JSON.stringify(mismatched), { status: 410 });
+    await assert.rejects(
+      client(`/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+    );
+  }
+});
+
+test("section captions count Unicode code points and reject blank or overlong values", async () => {
+  const emojiCaption = "😀".repeat(251);
+  const staticLink = { ...sectionLink, label_mode: "static", caption: emojiCaption };
+  const staticEntry = { ...sectionEntry, label_mode: "static", caption: emojiCaption };
+  const staticPage = { ...sectionPage, entries: [staticEntry] };
+  const clientFor = (payload) =>
+    createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => new Response(JSON.stringify(payload), { status: 200 }),
+    });
+  const pagePath = `/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}&limit=50`;
+  assert.deepEqual(await clientFor(staticPage)(pagePath), staticPage);
+  const linkClient = createHttpClient({
+    getCsrf: () => "csrf",
+    fetch: async () => new Response(JSON.stringify(staticLink), { status: 201 }),
+  });
+  assert.deepEqual(
+    await linkClient(`/notes/${SECTION_NOTE}/section-links`, {
+      method: "POST",
+      body: { ...sectionCreateRequest, label_mode: "static", caption: emojiCaption },
+    }),
+    staticLink,
+  );
+  for (const caption of ["   ", "😀".repeat(501), "valid\u0000caption"]) {
+    const invalidLink = { ...staticLink, caption };
+    const invalidPage = {
+      ...staticPage,
+      entries: [{ ...staticEntry, caption }],
+    };
+    const rejectClient = createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => new Response(JSON.stringify(invalidPage), { status: 200 }),
+    });
+    await assert.rejects(
+      rejectClient(pagePath),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+      `invalid caption page ${JSON.stringify(caption).slice(0, 20)}`,
+    );
+    const invalidLinkClient = createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => new Response(JSON.stringify(invalidLink), { status: 201 }),
+    });
+    await assert.rejects(
+      invalidLinkClient(`/notes/${SECTION_NOTE}/section-links`, {
+        method: "POST",
+        body: { ...sectionCreateRequest, label_mode: "static", caption },
+      }),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+    );
+  }
 });
 
 test("section endpoints fail closed on empty, malformed and mismatched 2xx receipts", async () => {
@@ -651,11 +732,10 @@ test("section endpoint denials preserve 401/403/404/409/410 without retry", asyn
 });
 
 test("UTF-8 section offsets convert to JavaScript offsets without normalization", async () => {
-  const { isSectionAnchorId, utf8ByteOffsetToStringOffset } = await import(
-    "../frontend/domain/section-links.ts"
-  );
-  assert.equal(isSectionAnchorId(SECTION_ANCHOR), true);
-  assert.equal(isSectionAnchorId("not-a-uuid"), false);
+  const { isCanonicalSectionUuid } = await import("../frontend/contracts/wiki.ts");
+  const { utf8ByteOffsetToStringOffset } = await import("../frontend/domain/section-links.ts");
+  assert.equal(isCanonicalSectionUuid(SECTION_ANCHOR), true);
+  assert.equal(isCanonicalSectionUuid("not-a-uuid"), false);
   const raw = "\uFEFF# 제목 😀\r\n\r\n## 다음\n";
   const encoder = new TextEncoder();
   const boundaries = [];

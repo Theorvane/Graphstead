@@ -20,7 +20,6 @@ export interface SectionLinkSourceContext {
   rev: number;
   canCreate: boolean;
   onCreated?: (link: SectionLink) => void;
-  onNotify?: (message: string) => void;
 }
 
 type HeadingStatus = "idle" | "loading" | "ready" | "pending" | "unavailable" | "error";
@@ -59,7 +58,10 @@ export function DocumentLinkDialog({
   const copy = sectionLinksCopy(i18n.resolvedLanguage ?? i18n.language);
   const composingRef = useRef(false);
   const [mode, setMode] = useState<"document" | "section">("document");
-  const [sectionUnavailable, setSectionUnavailable] = useState(false);
+  const [featureState, setFeatureState] = useState<{
+    noteId: string;
+    status: "checking" | "available" | "unavailable";
+  }>({ noteId: "", status: "unavailable" });
   const [target, setTarget] = useState<NoteSummary | null>(null);
   const [headingStatus, setHeadingStatus] = useState<HeadingStatus>("idle");
   const [headings, setHeadings] = useState<HeadingAnchorInfo[]>([]);
@@ -78,8 +80,16 @@ export function DocumentLinkDialog({
   const headingSeq = useRef(0);
   const headingCtrl = useRef<AbortController | null>(null);
   const createCtrl = useRef<AbortController | null>(null);
+  const featureCtrl = useRef<AbortController | null>(null);
 
-  const sectionEnabled = Boolean(api && sectionLinkSource?.canCreate && !sectionUnavailable);
+  const featureAvailable = Boolean(
+    sectionLinkSource &&
+      featureState.noteId === sectionLinkSource.noteId &&
+      featureState.status === "available",
+  );
+  const sectionEnabled = Boolean(
+    api && sectionLinkSource?.canCreate && !embedded && featureAvailable,
+  );
 
   useEffect(() => {
     if (!open) {
@@ -119,6 +129,42 @@ export function DocumentLinkDialog({
   }, [open]);
 
   useEffect(() => {
+    featureCtrl.current?.abort();
+    featureCtrl.current = null;
+    if (!open || !api || !sectionLinkSource?.canCreate || embedded) {
+      setFeatureState({ noteId: "", status: "unavailable" });
+      return;
+    }
+    const noteId = sectionLinkSource.noteId;
+    const ctrl = new AbortController();
+    featureCtrl.current = ctrl;
+    setFeatureState({ noteId, status: "checking" });
+    void (async () => {
+      try {
+        const result = await api<HeadingListResult>(
+          `/notes/${encodeURIComponent(noteId)}/headings`,
+          { signal: ctrl.signal },
+        );
+        if (ctrl.signal.aborted) return;
+        const available =
+          "status" in result
+            ? result.note_id === noteId
+            : "headings" in result && result.note_id === noteId;
+        setFeatureState({ noteId, status: available ? "available" : "unavailable" });
+        if (!available) setMode("document");
+      } catch {
+        if (ctrl.signal.aborted) return;
+        setFeatureState({ noteId, status: "unavailable" });
+        setMode("document");
+      }
+    })();
+    return () => {
+      ctrl.abort();
+      if (featureCtrl.current === ctrl) featureCtrl.current = null;
+    };
+  }, [open, api, sectionLinkSource?.noteId, sectionLinkSource?.canCreate, embedded]);
+
+  useEffect(() => {
     if (sectionLinkSource?.rev) setSourceRev(sectionLinkSource.rev);
   }, [sectionLinkSource?.noteId, sectionLinkSource?.rev]);
 
@@ -135,6 +181,7 @@ export function DocumentLinkDialog({
     () => () => {
       headingCtrl.current?.abort();
       createCtrl.current?.abort();
+      featureCtrl.current?.abort();
     },
     [],
   );
@@ -150,6 +197,8 @@ export function DocumentLinkDialog({
     setSelectedHeading(null);
     setConflict(false);
     setSuccessLink(null);
+    setLabelMode("live");
+    setCaption("");
   }
 
   function selectTarget(note: NoteSummary) {
@@ -157,10 +206,7 @@ export function DocumentLinkDialog({
     void loadHeadings(note);
   }
 
-  async function loadHeadings(
-    note: NoteSummary,
-    options: { keepSelection?: boolean; sourceRevOverride?: number } = {},
-  ) {
+  async function loadHeadings(note: NoteSummary, options: { keepSelection?: boolean } = {}) {
     if (!api) return;
     const seq = ++headingSeq.current;
     headingCtrl.current?.abort();
@@ -205,17 +251,8 @@ export function DocumentLinkDialog({
       if (seq !== headingSeq.current || ctrl.signal.aborted) return;
       const status = errorStatus(error);
       if (status === 401 || status === 403 || status === 404) {
-        if (status === 404) {
-          setSectionUnavailable(true);
-          setMode("document");
-          clearSectionState();
-          setFeedback(null);
-          return;
-        }
-        setSectionUnavailable(true);
-        setMode("document");
         clearSectionState();
-        setFeedback({ tone: "error", text: copy.unavailable });
+        setFeedback({ tone: "error", text: copy.revoked });
         return;
       }
       setHeadingStatus("error");
@@ -279,7 +316,6 @@ export function DocumentLinkDialog({
       setBusy(false);
       const status = errorStatus(error);
       if (status === 401 || status === 403 || status === 404) {
-        if (status === 404) setSectionUnavailable(true);
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;
@@ -301,9 +337,15 @@ export function DocumentLinkDialog({
       successLink
     )
       return;
-    if (labelMode === "static" && !caption.trim()) {
-      setFeedback({ tone: "error", text: copy.captionRequired });
-      return;
+    if (labelMode === "static") {
+      if (!caption.trim()) {
+        setFeedback({ tone: "error", text: copy.captionRequired });
+        return;
+      }
+      if (Array.from(caption).length > 500 || caption.includes("\x00")) {
+        setFeedback({ tone: "error", text: copy.captionTooLong });
+        return;
+      }
     }
     setBusy(true);
     setFeedback(null);
@@ -346,20 +388,19 @@ export function DocumentLinkDialog({
         setFeedback({ tone: "error", text: copy.conflict });
         return;
       }
-      if (status === 401 || status === 403 || status === 404 || status === 410) {
-        const text =
-          status === 410
-            ? copy.retiredTarget
-            : status === 404 || status === 401 || status === 403
-              ? copy.revoked
-              : copy.unavailable;
+      if (status === 401 || status === 403 || status === 404) {
+        clearSectionState();
+        setFeedback({ tone: "error", text: copy.revoked });
+        return;
+      }
+      if (status === 410) {
         setHeadings([]);
         setSelectedHeading(null);
         setTargetRevision(null);
         setSuccessLink(null);
         setConflict(false);
         setHeadingStatus("unavailable");
-        setFeedback({ tone: "error", text });
+        setFeedback({ tone: "error", text: copy.retiredTarget });
         return;
       }
       setFeedback({ tone: "error", text: copy.unavailable });
@@ -384,8 +425,19 @@ export function DocumentLinkDialog({
     buttons[next]?.focus();
   }
 
+  const showSectionPane = sectionEnabled && mode === "section" && target !== null;
+  const pickerFeedback =
+    mode === "section" && target === null && feedback ? (
+      <p
+        className="section-feedback"
+        role={feedback.tone === "error" ? "alert" : "status"}
+        data-tone={feedback.tone}
+      >
+        {feedback.text}
+      </p>
+    ) : null;
   const modeSwitch =
-    sectionEnabled && !embedded && target === null ? (
+    sectionEnabled && target === null ? (
       <div className="section-mode-switch" role="group" aria-label={copy.modeLabel}>
         <button
           type="button"
@@ -405,8 +457,13 @@ export function DocumentLinkDialog({
         </button>
       </div>
     ) : undefined;
-
-  const showSectionPane = sectionEnabled && mode === "section" && target !== null;
+  const pickerHeader =
+    modeSwitch || pickerFeedback ? (
+      <>
+        {modeSwitch}
+        {pickerFeedback}
+      </>
+    ) : undefined;
 
   return (
     <Dialog.Root
@@ -607,7 +664,6 @@ export function DocumentLinkDialog({
                             type="text"
                             aria-label={copy.captionLabel}
                             placeholder={copy.captionPlaceholder}
-                            maxLength={500}
                             value={caption}
                             disabled={busy}
                             onChange={(event) => setCaption(event.target.value)}
@@ -691,11 +747,11 @@ export function DocumentLinkDialog({
             <WikiLinkPickerPanel
               notes={notes}
               currentId={currentId}
-              aboveInput={modeSwitch}
+              aboveInput={pickerHeader}
               closeOnSelect={mode !== "section"}
               onSelect={(note) => {
                 if (composingRef.current) return;
-                if (mode === "section" && sectionEnabled && !embedded) {
+                if (mode === "section" && sectionEnabled) {
                   selectTarget(note);
                   return;
                 }
