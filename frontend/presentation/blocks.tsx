@@ -30,7 +30,7 @@ import {
   preserveWikilinksInMarkdown,
   type DocumentLinkTarget,
 } from "./document-link";
-import { DocumentLinkDialog } from "./document-link-dialog";
+import { DocumentLinkDialog, type SectionLinkSourceContext } from "./document-link-dialog";
 import "./block-editor.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as ContextMenu from "@radix-ui/react-context-menu";
@@ -387,7 +387,10 @@ export function Blocks({
   documentKey,
   readOnly = false,
   notes = [],
+  notesRequestGenerationRef,
+  notesAppliedGeneration = 0,
   onSection,
+  sectionLinkSource,
 }: {
   raw: string;
   setRaw: (value: string) => void;
@@ -395,7 +398,10 @@ export function Blocks({
   documentKey: string;
   readOnly?: boolean;
   notes?: NoteSummary[];
+  notesRequestGenerationRef?: React.MutableRefObject<number>;
+  notesAppliedGeneration?: number;
   onSection?: (value: string) => void;
+  sectionLinkSource?: SectionLinkSourceContext;
 }) {
   const { t } = useTranslation();
   const empty = MD.parse(raw).length === 0;
@@ -867,7 +873,11 @@ export function Blocks({
       )}
       <DocumentLinkDialog
         open={linkPickerOpen && !readOnly}
+        api={api}
+        sectionLinkSource={sectionLinkSource}
         notes={notes}
+        notesRequestGenerationRef={notesRequestGenerationRef}
+        notesAppliedGeneration={notesAppliedGeneration}
         currentId={documentKey}
         onSelect={(target) => finishDocumentLink(target)}
         onClose={() => finishDocumentLink()}

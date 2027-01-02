@@ -48,7 +48,7 @@ import {
   preserveWikilinksInMarkdown,
   type DocumentLinkTarget,
 } from "./document-link";
-import { DocumentLinkDialog } from "./document-link-dialog";
+import { DocumentLinkDialog, type SectionLinkSourceContext } from "./document-link-dialog";
 import "./block-editor.css";
 import "./heading-fold.css";
 import * as Menu from "@radix-ui/react-dropdown-menu";
@@ -886,6 +886,8 @@ export function Blocks({
   documentKey,
   readOnly = false,
   notes = [],
+  notesRequestGenerationRef,
+  notesAppliedGeneration = 0,
   onSection,
   embeddedRef,
   slashHostRef,
@@ -893,6 +895,7 @@ export function Blocks({
   headingFolded,
   headingFocus,
   onToggleHeadingFold,
+  sectionLinkSource,
 }: {
   raw: string;
   setRaw: (value: string) => void;
@@ -900,6 +903,8 @@ export function Blocks({
   documentKey: string;
   readOnly?: boolean;
   notes?: NoteSummary[];
+  notesRequestGenerationRef?: React.MutableRefObject<number>;
+  notesAppliedGeneration?: number;
   onSection?: (value: string) => void;
   embeddedRef?: React.Ref<TemplateBlocksHandle>;
   slashHostRef?: React.RefObject<HTMLElement | null>;
@@ -907,6 +912,7 @@ export function Blocks({
   headingFolded?: FoldState;
   headingFocus?: SubtreeFocusState | null;
   onToggleHeadingFold?: (headingId: string) => void;
+  sectionLinkSource?: SectionLinkSourceContext;
 }) {
   const { t, i18n } = useTranslation();
   const embedded = embeddedRef != null;
@@ -1587,7 +1593,11 @@ export function Blocks({
       <DocumentLinkDialog
         open={linkPickerOpen && !readOnly}
         embedded={embedded}
+        api={api}
+        sectionLinkSource={sectionLinkSource}
         notes={notes}
+        notesRequestGenerationRef={notesRequestGenerationRef}
+        notesAppliedGeneration={notesAppliedGeneration}
         currentId={embedded ? `template:${documentKey}` : documentKey}
         onSelect={(target) => finishDocumentLink(target)}
         onClose={() => finishDocumentLink()}

@@ -14,6 +14,11 @@ import { ko } from "../frontend/presentation/i18n/locales/ko.ts";
 import { en } from "../frontend/presentation/i18n/locales/en.ts";
 import { errorMessage, isComposing } from "../frontend/presentation/events.ts";
 import { citationLink } from "../frontend/presentation/note-navigation.ts";
+import {
+  SECTION_LINKS_COPY,
+  sectionLinksCopy,
+  sectionLinksText,
+} from "../frontend/presentation/section-links-copy.ts";
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const require = createRequire(
@@ -346,4 +351,29 @@ test("agent linked-page proposal warnings and stale proposals are mapped in both
     assert.ok(panel.includes(pair[0]), `agent-panel warning map ${pair[0]}`);
   }
   assert.ok(panel.includes('message === "proposal_stale"'), "proposal_stale maps to stale error");
+});
+
+test("component-local section links copy is complete in EN and KO with matching placeholders", () => {
+  const enKeys = Object.keys(SECTION_LINKS_COPY.en).sort();
+  const koKeys = Object.keys(SECTION_LINKS_COPY.ko).sort();
+  assert.deepEqual(enKeys, koKeys);
+  for (const key of enKeys) {
+    const enValue = SECTION_LINKS_COPY.en[key];
+    const koValue = SECTION_LINKS_COPY.ko[key];
+    assert.equal(typeof enValue, "string", `en.${key}`);
+    assert.equal(typeof koValue, "string", `ko.${key}`);
+    assert.ok(enValue.trim().length > 0, `en.${key}`);
+    assert.ok(koValue.trim().length > 0, `ko.${key}`);
+    assert.deepEqual(placeholders(enValue), placeholders(koValue), `placeholders ${key}`);
+  }
+  assert.equal(sectionLinksCopy("ko-KR").chooseSection, "섹션 선택");
+  assert.equal(sectionLinksCopy("en-US").chooseSection, "Choose section");
+  assert.equal(
+    sectionLinksText(sectionLinksCopy("en"), "sectionBacklinksCount", { count: 2 }),
+    "2 source pages",
+  );
+  assert.equal(
+    sectionLinksText(sectionLinksCopy("ko"), "sectionBacklinksCount", { count: 2 }),
+    "원본 문서 2개",
+  );
 });

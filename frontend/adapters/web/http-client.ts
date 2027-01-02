@@ -1,10 +1,18 @@
 import type { WikiClient, ClientOptions, SessionBindings } from "../../contracts/wiki";
 import {
+  isHeadingAnchorList,
+  isHeadingAnchorLive,
+  isSectionPending,
+  isHeadingAnchorRetired,
   isMeetingAdoptionCommitResult,
   isMeetingAdoptionPreview,
   isSavedSearch,
   isSavedSearchDelete,
   isSavedSearchList,
+  isSectionBacklinkGroupPage,
+  isSectionBacklinksSummary,
+  isSectionLink,
+  isSectionLinkDelete,
 } from "../../contracts/wiki.ts";
 import { AgentRunStreamError, readAgentRun } from "./agent-run-stream.ts";
 
@@ -16,6 +24,175 @@ export class ApiError extends Error {
     this.status = status;
     this.code = code;
   }
+}
+const sectionLinksUnreadableCode = "section_links_response_unreadable";
+function unreadableSectionLinks() {
+  return new ApiError("Section link response unreadable", 502, sectionLinksUnreadableCode);
+}
+type SectionRoute =
+  | { kind: "headings"; noteId: string }
+  | { kind: "heading"; noteId: string; anchorId: string }
+  | { kind: "backlinks"; noteId: string; anchorId: string | null }
+  | { kind: "create"; noteId: string }
+  | { kind: "update"; noteId: string; linkId: string }
+  | { kind: "delete"; noteId: string; linkId: string };
+function decodeSectionSegment(value: string) {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return null;
+  }
+}
+function sectionRequestRoute(pathname: string, query: string, method: string): SectionRoute | null {
+  let match = /^\/notes\/([^/]+)\/headings$/.exec(pathname);
+  if (match) {
+    const noteId = decodeSectionSegment(match[1]);
+    return noteId ? { kind: "headings", noteId } : null;
+  }
+  match = /^\/notes\/([^/]+)\/headings\/([^/]+)$/.exec(pathname);
+  if (match) {
+    const noteId = decodeSectionSegment(match[1]);
+    const anchorId = decodeSectionSegment(match[2]);
+    return noteId && anchorId ? { kind: "heading", noteId, anchorId } : null;
+  }
+  if (/^\/notes\/([^/]+)\/section-backlinks$/.test(pathname)) {
+    match = /^\/notes\/([^/]+)\/section-backlinks$/.exec(pathname)!;
+    const noteId = decodeSectionSegment(match[1]);
+    const anchor = new URLSearchParams(query).get("anchor");
+    return noteId ? { kind: "backlinks", noteId, anchorId: anchor } : null;
+  }
+  match = /^\/notes\/([^/]+)\/section-links$/.exec(pathname);
+  if (match) {
+    const noteId = decodeSectionSegment(match[1]);
+    return noteId ? { kind: "create", noteId } : null;
+  }
+  match = /^\/notes\/([^/]+)\/section-links\/([^/]+)$/.exec(pathname);
+  if (match) {
+    const noteId = decodeSectionSegment(match[1]);
+    const linkId = decodeSectionSegment(match[2]);
+    return noteId && linkId
+      ? { kind: method === "DELETE" ? "delete" : "update", noteId, linkId }
+      : null;
+  }
+  return null;
+}
+function sameSectionId(left: string, right: string) {
+  return left.toLowerCase() === right.toLowerCase();
+}
+function sameInlineId(left: unknown, right: string) {
+  return typeof left === "string" && sameSectionId(left, right);
+}
+function bodyRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
+}
+async function readSectionResponse(
+  route: SectionRoute,
+  method: string,
+  status: number,
+  response: Response,
+  body: unknown,
+): Promise<unknown> {
+  if (status === 204 || status === 205) throw unreadableSectionLinks();
+  let payload: unknown;
+  try {
+    payload = await response.json();
+  } catch {
+    throw unreadableSectionLinks();
+  }
+  if (payload === null || payload === undefined) throw unreadableSectionLinks();
+  if (route.kind === "headings" && method === "GET") {
+    if (status === 202) {
+      if (!isSectionPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+        throw unreadableSectionLinks();
+      return payload;
+    }
+    if (
+      status !== 200 ||
+      !isHeadingAnchorList(payload) ||
+      !sameSectionId(payload.note_id, route.noteId)
+    )
+      throw unreadableSectionLinks();
+    return payload;
+  }
+  if (route.kind === "heading" && method === "GET") {
+    if (status === 202) {
+      if (!isSectionPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+        throw unreadableSectionLinks();
+      return payload;
+    }
+    if (
+      status !== 200 ||
+      !isHeadingAnchorLive(payload) ||
+      !sameSectionId(payload.note_id, route.noteId) ||
+      !sameSectionId(payload.anchor_id, route.anchorId)
+    )
+      throw unreadableSectionLinks();
+    return payload;
+  }
+  if (route.kind === "backlinks" && method === "GET") {
+    if (status === 202) {
+      if (!isSectionPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+        throw unreadableSectionLinks();
+      return payload;
+    }
+    if (status !== 200) throw unreadableSectionLinks();
+    if (route.anchorId === null) {
+      if (!isSectionBacklinksSummary(payload) || !sameSectionId(payload.note_id, route.noteId))
+        throw unreadableSectionLinks();
+      return payload;
+    }
+    if (
+      !isSectionBacklinkGroupPage(payload) ||
+      !sameSectionId(payload.note_id, route.noteId) ||
+      !sameSectionId(payload.anchor.anchor_id, route.anchorId)
+    )
+      throw unreadableSectionLinks();
+    return payload;
+  }
+  if (route.kind === "create" && method === "POST") {
+    if (status !== 200 && status !== 201) throw unreadableSectionLinks();
+    if (!isSectionLink(payload) || !sameSectionId(payload.source_note_id, route.noteId))
+      throw unreadableSectionLinks();
+    const request = bodyRecord(body);
+    if (
+      !sameInlineId(request.target_note_id, payload.target_note_id) ||
+      !sameInlineId(request.target_anchor_id, payload.target_anchor_id) ||
+      request.label_mode !== payload.label_mode ||
+      (payload.label_mode === "static" && request.caption !== payload.caption) ||
+      payload.version !== 1
+    )
+      throw unreadableSectionLinks();
+    return payload;
+  }
+  if (route.kind === "update" && method === "PATCH") {
+    if (status !== 200) throw unreadableSectionLinks();
+    if (
+      !isSectionLink(payload) ||
+      !sameSectionId(payload.source_note_id, route.noteId) ||
+      !sameSectionId(payload.id, route.linkId)
+    )
+      throw unreadableSectionLinks();
+    const request = bodyRecord(body);
+    if (
+      !sameInlineId(request.target_note_id, payload.target_note_id) ||
+      !sameInlineId(request.target_anchor_id, payload.target_anchor_id) ||
+      request.label_mode !== payload.label_mode ||
+      (payload.label_mode === "static" && request.caption !== payload.caption) ||
+      typeof request.expected_link_version !== "number" ||
+      payload.version !== request.expected_link_version + 1
+    )
+      throw unreadableSectionLinks();
+    return payload;
+  }
+  if (route.kind === "delete" && method === "DELETE") {
+    if (status !== 200) throw unreadableSectionLinks();
+    if (!isSectionLinkDelete(payload) || !sameSectionId(payload.id, route.linkId))
+      throw unreadableSectionLinks();
+    return payload;
+  }
+  throw unreadableSectionLinks();
 }
 const savedSearchUnreadableCode = "saved_search_response_unreadable";
 function unreadableSavedSearch() {
@@ -51,6 +228,7 @@ export function createHttpClient({
 }: HttpClientDependencies): WikiClient {
   return async (path: string, options: ClientOptions = {}) => {
     const { onAgentProgress, ...init } = options;
+    const requestBody = init.body;
     const headers: Record<string, string> = { ...init.headers };
     const workspaceId = getWorkspaceId?.();
     if (workspaceId && !headers["X-Workspace-Id"]) {
@@ -93,7 +271,27 @@ export function createHttpClient({
       body: body as BodyInit | undefined,
       headers,
     });
+    const method = (init.method || "GET").toUpperCase();
+    const queryIndex = path.indexOf("?");
+    const pathname = queryIndex >= 0 ? path.slice(0, queryIndex) : path;
+    const query = queryIndex >= 0 ? path.slice(queryIndex + 1) : "";
+    const sectionRoute = sectionRequestRoute(pathname, query, method);
     if (!response.ok) {
+      if (method === "GET" && sectionRoute?.kind === "heading" && response.status === 410) {
+        let retired: unknown;
+        try {
+          retired = await response.json();
+        } catch {
+          throw unreadableSectionLinks();
+        }
+        if (
+          !isHeadingAnchorRetired(retired) ||
+          !sameSectionId(retired.note_id, sectionRoute.noteId) ||
+          !sameSectionId(retired.anchor_id, sectionRoute.anchorId)
+        )
+          throw unreadableSectionLinks();
+        return retired as never;
+      }
       const payload: unknown = await response.json().catch(() => null);
       if (response.status === 401) onUnauthorized?.();
       const fields =
@@ -110,6 +308,15 @@ export function createHttpClient({
         response.status,
         code,
       );
+    }
+    if (sectionRoute) {
+      return (await readSectionResponse(
+        sectionRoute,
+        method,
+        response.status,
+        response,
+        requestBody,
+      )) as never;
     }
     if (streamRun && onAgentProgress) {
       try {
@@ -136,7 +343,6 @@ export function createHttpClient({
       }
       return payload as never;
     }
-    const method = (init.method || "GET").toUpperCase();
     const meetingAdoptionPreview =
       method === "POST" && /^\/meetings\/[^/]+\/adopt\/preview$/.test(path);
     const meetingAdoptionCommit = method === "POST" && /^\/meetings\/[^/]+\/adopt$/.test(path);

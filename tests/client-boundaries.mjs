@@ -216,3 +216,538 @@ test('refreshing A cannot cancel navigation to B and old navigation cannot win',
   assert.equal(clickA(), true);
   assert.equal(reloadB(), false);
 });
+
+const SECTION_NOTE = "11111111-1111-4111-8111-111111111111";
+const SECTION_TARGET = "22222222-2222-4222-8222-222222222222";
+const SECTION_ANCHOR = "33333333-3333-4333-8333-333333333333";
+const SECTION_ANCHOR_2 = "44444444-4444-4444-8444-444444444444";
+const SECTION_LINK = "55555555-5555-4555-8555-555555555555";
+const SECTION_LINK_2 = "66666666-6666-4666-8666-666666666666";
+const SECTION_PARSER = "heading-anchors-v1";
+const sectionHeading = {
+  anchor_id: SECTION_ANCHOR,
+  title: "Alpha <img src=x onerror=alert(1)>",
+  level: 2,
+  start: 3,
+  end: 20,
+  section_end: 42,
+  parent_anchor_id: null,
+  state: "live",
+};
+const sectionList = {
+  note_id: SECTION_TARGET,
+  rev: 2,
+  parser_version: SECTION_PARSER,
+  headings: [sectionHeading],
+};
+const sectionLive = { note_id: SECTION_TARGET, rev: 2, ...sectionHeading };
+const sectionPending = {
+  status: "pending",
+  detail: "Heading reconciliation pending",
+  note_id: SECTION_TARGET,
+  rev: 2,
+};
+const sectionLink = {
+  id: SECTION_LINK,
+  source_note_id: SECTION_NOTE,
+  target_note_id: SECTION_TARGET,
+  target_anchor_id: SECTION_ANCHOR,
+  label_mode: "live",
+  caption: null,
+  version: 1,
+};
+const sectionSummary = {
+  note_id: SECTION_TARGET,
+  rev: 2,
+  parser_version: SECTION_PARSER,
+  groups: [
+    {
+      anchor_id: SECTION_ANCHOR,
+      state: "live",
+      title: "Alpha",
+      level: 2,
+      start: 3,
+      end: 20,
+      section_end: 42,
+      parent_anchor_id: null,
+      retired_rev: null,
+      source_count: 1,
+    },
+    {
+      anchor_id: SECTION_ANCHOR_2,
+      state: "ambiguous",
+      title: null,
+      level: null,
+      start: null,
+      end: null,
+      section_end: null,
+      parent_anchor_id: null,
+      retired_rev: 1,
+      source_count: 2,
+    },
+  ],
+};
+const sectionEntry = {
+  link_id: SECTION_LINK,
+  source_note_id: SECTION_NOTE,
+  source_title: "Source <script>inert</script>",
+  target_anchor_id: SECTION_ANCHOR,
+  label_mode: "live",
+  caption: null,
+  link_version: 1,
+};
+const sectionPage = {
+  note_id: SECTION_TARGET,
+  rev: 2,
+  parser_version: SECTION_PARSER,
+  anchor: {
+    anchor_id: SECTION_ANCHOR,
+    state: "live",
+    title: "Alpha",
+    level: 2,
+    start: 3,
+    end: 20,
+    section_end: 42,
+    parent_anchor_id: null,
+    retired_rev: null,
+  },
+  source_count: 2,
+  entries: [sectionEntry],
+  next_cursor: "cursor-one",
+  has_more: true,
+};
+const sectionCreateRequest = {
+  expected_source_rev: 4,
+  target_note_id: SECTION_TARGET,
+  target_anchor_id: SECTION_ANCHOR,
+  expected_target_rev: 2,
+  label_mode: "live",
+};
+const sectionPatchRequest = {
+  expected_source_rev: 4,
+  target_note_id: SECTION_TARGET,
+  target_anchor_id: SECTION_ANCHOR_2,
+  expected_target_rev: 2,
+  label_mode: "static",
+  caption: "Custom caption",
+  expected_old_target_rev: 2,
+  expected_link_version: 1,
+};
+const sectionDeleteRequest = {
+  expected_source_rev: 4,
+  expected_old_target_rev: 2,
+  expected_link_version: 1,
+};
+
+test("section endpoints preserve exact wire payloads, CSRF headers and request bodies", async () => {
+  const calls = [];
+  const responses = new Map();
+  const client = createHttpClient({
+    getCsrf: () => "section-csrf",
+    getWorkspaceId: () => "section-ws",
+    onUnauthorized: () => assert.fail("410 is not unauthorized"),
+    fetch: async (url, options) => {
+      calls.push({ url, ...options });
+      const key = `${options?.method || "GET"} ${url}`;
+      const next = responses.get(key);
+      assert.ok(next, `unexpected request ${key}`);
+      return next;
+    },
+  });
+  const json = (payload, status = 200) => new Response(JSON.stringify(payload), { status });
+  responses.set(`GET /api/notes/${SECTION_TARGET}/headings`, json(sectionList));
+  responses.set(`GET /api/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`, json(sectionLive));
+  responses.set(`GET /api/notes/${SECTION_TARGET}/section-backlinks`, json(sectionSummary));
+  responses.set(
+    `GET /api/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}&limit=50`,
+    json(sectionPage),
+  );
+  responses.set(`POST /api/notes/${SECTION_NOTE}/section-links`, json(sectionLink, 201));
+  responses.set(
+    `PATCH /api/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+    json({
+      ...sectionLink,
+      target_anchor_id: SECTION_ANCHOR_2,
+      label_mode: "static",
+      caption: "Custom caption",
+      version: 2,
+    }),
+  );
+  responses.set(
+    `DELETE /api/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+    json({ id: SECTION_LINK, deleted: true }),
+  );
+  assert.deepEqual(await client(`/notes/${SECTION_TARGET}/headings`), sectionList);
+  assert.deepEqual(
+    await client(`/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`),
+    sectionLive,
+  );
+  assert.deepEqual(await client(`/notes/${SECTION_TARGET}/section-backlinks`), sectionSummary);
+  assert.deepEqual(
+    await client(`/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}&limit=50`),
+    sectionPage,
+  );
+  assert.deepEqual(
+    await client(`/notes/${SECTION_NOTE}/section-links`, {
+      method: "POST",
+      body: sectionCreateRequest,
+    }),
+    sectionLink,
+  );
+  assert.deepEqual(
+    await client(`/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`, {
+      method: "PATCH",
+      body: sectionPatchRequest,
+    }),
+    {
+      ...sectionLink,
+      target_anchor_id: SECTION_ANCHOR_2,
+      label_mode: "static",
+      caption: "Custom caption",
+      version: 2,
+    },
+  );
+  assert.deepEqual(
+    await client(`/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`, {
+      method: "DELETE",
+      body: sectionDeleteRequest,
+    }),
+    { id: SECTION_LINK, deleted: true },
+  );
+  for (const call of calls.filter((item) => (item.method || "GET") !== "GET")) {
+    assert.equal(call.headers["X-CSRF"], "section-csrf");
+    assert.equal(call.headers["X-Workspace-Id"], "section-ws");
+    assert.equal(call.headers["Content-Type"], "application/json");
+  }
+  assert.deepEqual(
+    JSON.parse(calls.find((item) => item.method === "POST").body),
+    sectionCreateRequest,
+  );
+  assert.deepEqual(
+    JSON.parse(calls.find((item) => item.method === "PATCH").body),
+    sectionPatchRequest,
+  );
+  assert.deepEqual(
+    JSON.parse(calls.find((item) => item.method === "DELETE").body),
+    sectionDeleteRequest,
+  );
+});
+
+test("section endpoints preserve 202 pending and 410 retired states strictly", async () => {
+  const pending = () => new Response(JSON.stringify(sectionPending), { status: 202 });
+  const retired = (state) =>
+    new Response(
+      JSON.stringify({
+        note_id: SECTION_TARGET,
+        anchor_id: SECTION_ANCHOR,
+        state,
+        retired_rev: 2,
+      }),
+      { status: 410 },
+    );
+  let respond = () => pending();
+  const client = createHttpClient({
+    getCsrf: () => null,
+    fetch: async () => respond(),
+  });
+  assert.deepEqual(await client(`/notes/${SECTION_TARGET}/headings`), sectionPending);
+  assert.deepEqual(
+    await client(`/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`),
+    sectionPending,
+  );
+  assert.deepEqual(await client(`/notes/${SECTION_TARGET}/section-backlinks`), sectionPending);
+  for (const state of ["deleted", "ambiguous"]) {
+    respond = () => retired(state);
+    assert.deepEqual(await client(`/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`), {
+      note_id: SECTION_TARGET,
+      anchor_id: SECTION_ANCHOR,
+      state,
+      retired_rev: 2,
+    });
+  }
+  respond = () =>
+    new Response(JSON.stringify({ ...sectionPending, status: "ready" }), { status: 202 });
+  await assert.rejects(
+    client(`/notes/${SECTION_TARGET}/headings`),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 502 &&
+      error.code === "section_links_response_unreadable",
+  );
+  respond = () =>
+    new Response(
+      JSON.stringify({
+        note_id: SECTION_TARGET,
+        anchor_id: SECTION_ANCHOR,
+        state: "live",
+        retired_rev: null,
+      }),
+      { status: 410 },
+    );
+  await assert.rejects(
+    client(`/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`),
+    (error) =>
+      error instanceof ApiError &&
+      error.status === 502 &&
+      error.code === "section_links_response_unreadable",
+  );
+  for (const mismatched of [
+    {
+      note_id: SECTION_NOTE,
+      anchor_id: SECTION_ANCHOR,
+      state: "deleted",
+      retired_rev: 2,
+    },
+    {
+      note_id: SECTION_TARGET,
+      anchor_id: SECTION_ANCHOR_2,
+      state: "ambiguous",
+      retired_rev: 2,
+    },
+  ]) {
+    respond = () => new Response(JSON.stringify(mismatched), { status: 410 });
+    await assert.rejects(
+      client(`/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+    );
+  }
+});
+
+test("section captions count Unicode code points and reject blank or overlong values", async () => {
+  const emojiCaption = "😀".repeat(251);
+  const staticLink = { ...sectionLink, label_mode: "static", caption: emojiCaption };
+  const staticEntry = { ...sectionEntry, label_mode: "static", caption: emojiCaption };
+  const staticPage = { ...sectionPage, entries: [staticEntry] };
+  const clientFor = (payload) =>
+    createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => new Response(JSON.stringify(payload), { status: 200 }),
+    });
+  const pagePath = `/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}&limit=50`;
+  assert.deepEqual(await clientFor(staticPage)(pagePath), staticPage);
+  const linkClient = createHttpClient({
+    getCsrf: () => "csrf",
+    fetch: async () => new Response(JSON.stringify(staticLink), { status: 201 }),
+  });
+  assert.deepEqual(
+    await linkClient(`/notes/${SECTION_NOTE}/section-links`, {
+      method: "POST",
+      body: { ...sectionCreateRequest, label_mode: "static", caption: emojiCaption },
+    }),
+    staticLink,
+  );
+  for (const caption of ["   ", "😀".repeat(501), "valid\u0000caption"]) {
+    const invalidLink = { ...staticLink, caption };
+    const invalidPage = {
+      ...staticPage,
+      entries: [{ ...staticEntry, caption }],
+    };
+    const rejectClient = createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => new Response(JSON.stringify(invalidPage), { status: 200 }),
+    });
+    await assert.rejects(
+      rejectClient(pagePath),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+      `invalid caption page ${JSON.stringify(caption).slice(0, 20)}`,
+    );
+    const invalidLinkClient = createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => new Response(JSON.stringify(invalidLink), { status: 201 }),
+    });
+    await assert.rejects(
+      invalidLinkClient(`/notes/${SECTION_NOTE}/section-links`, {
+        method: "POST",
+        body: { ...sectionCreateRequest, label_mode: "static", caption },
+      }),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+    );
+  }
+});
+
+test("section endpoints fail closed on empty, malformed and mismatched 2xx receipts", async () => {
+  const cases = [
+    ["GET", `/notes/${SECTION_TARGET}/headings`, 204, null],
+    ["GET", `/notes/${SECTION_TARGET}/headings`, 205, null],
+    ["GET", `/notes/${SECTION_TARGET}/headings`, 200, {}],
+    ["GET", `/notes/${SECTION_TARGET}/headings`, 200, "{", true],
+    ["GET", `/notes/${SECTION_TARGET}/headings`, 200, { ...sectionList, extra: true }],
+    ["GET", `/notes/${SECTION_TARGET}/headings`, 200, { ...sectionList, note_id: SECTION_NOTE }],
+    [
+      "GET",
+      `/notes/${SECTION_TARGET}/headings`,
+      200,
+      { ...sectionList, headings: [{ ...sectionHeading, start: 99, end: 10 }] },
+    ],
+    ["GET", `/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`, 204, null],
+    [
+      "GET",
+      `/notes/${SECTION_TARGET}/headings/${SECTION_ANCHOR}`,
+      200,
+      { ...sectionLive, anchor_id: SECTION_ANCHOR_2 },
+    ],
+    ["GET", `/notes/${SECTION_TARGET}/section-backlinks`, 204, null],
+    [
+      "GET",
+      `/notes/${SECTION_TARGET}/section-backlinks`,
+      200,
+      { ...sectionSummary, groups: [{ ...sectionSummary.groups[0], title: null }] },
+    ],
+    [
+      "GET",
+      `/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}`,
+      200,
+      { ...sectionPage, has_more: true, next_cursor: null },
+    ],
+    [
+      "GET",
+      `/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}`,
+      200,
+      { ...sectionPage, entries: [{ ...sectionEntry, label_mode: "static", caption: null }] },
+    ],
+    [
+      "GET",
+      `/notes/${SECTION_TARGET}/section-backlinks?anchor=${SECTION_ANCHOR}`,
+      200,
+      { ...sectionPage, entries: [{ ...sectionEntry, source_title: 7 }] },
+    ],
+    ["POST", `/notes/${SECTION_NOTE}/section-links`, 204, null, false, sectionCreateRequest],
+    [
+      "POST",
+      `/notes/${SECTION_NOTE}/section-links`,
+      200,
+      { ...sectionLink, version: 2 },
+      false,
+      sectionCreateRequest,
+    ],
+    [
+      "POST",
+      `/notes/${SECTION_NOTE}/section-links`,
+      201,
+      { ...sectionLink, target_anchor_id: SECTION_ANCHOR_2 },
+      false,
+      sectionCreateRequest,
+    ],
+    [
+      "PATCH",
+      `/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+      204,
+      null,
+      false,
+      sectionPatchRequest,
+    ],
+    [
+      "PATCH",
+      `/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+      200,
+      {
+        ...sectionLink,
+        target_anchor_id: SECTION_ANCHOR_2,
+        label_mode: "static",
+        caption: "Custom caption",
+        version: 9,
+      },
+      false,
+      sectionPatchRequest,
+    ],
+    [
+      "DELETE",
+      `/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+      205,
+      null,
+      false,
+      sectionDeleteRequest,
+    ],
+    [
+      "DELETE",
+      `/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+      200,
+      { id: SECTION_LINK_2, deleted: true },
+      false,
+      sectionDeleteRequest,
+    ],
+    [
+      "DELETE",
+      `/notes/${SECTION_NOTE}/section-links/${SECTION_LINK}`,
+      200,
+      { id: SECTION_LINK, deleted: false },
+      false,
+      sectionDeleteRequest,
+    ],
+  ];
+  for (const [method, path, status, payload, raw, body] of cases) {
+    let calls = 0;
+    const client = createHttpClient({
+      getCsrf: () => "csrf",
+      fetch: async () => {
+        calls += 1;
+        if (raw) return new Response(payload, { status });
+        return new Response(payload === null ? null : JSON.stringify(payload), { status });
+      },
+    });
+    await assert.rejects(
+      client(path, { method, body }),
+      (error) =>
+        error instanceof ApiError &&
+        error.status === 502 &&
+        error.code === "section_links_response_unreadable",
+      `${method} ${path} ${status}`,
+    );
+    assert.equal(calls, 1);
+  }
+});
+
+test("section endpoint denials preserve 401/403/404/409/410 without retry", async () => {
+  for (const status of [401, 403, 404, 409, 410]) {
+    let calls = 0;
+    let unauthorized = 0;
+    const detail = status === 404 ? "Not found" : "Section conflict";
+    const client = createHttpClient({
+      getCsrf: () => "csrf",
+      onUnauthorized: () => unauthorized++,
+      fetch: async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ detail }), { status });
+      },
+    });
+    await assert.rejects(
+      client(`/notes/${SECTION_NOTE}/section-links`, {
+        method: "POST",
+        body: sectionCreateRequest,
+      }),
+      (error) => error instanceof ApiError && error.status === status && error.message === detail,
+    );
+    assert.equal(calls, 1);
+    assert.equal(unauthorized, status === 401 ? 1 : 0);
+  }
+});
+
+test("UTF-8 section offsets convert to JavaScript offsets without normalization", async () => {
+  const { isCanonicalSectionUuid } = await import("../frontend/contracts/wiki.ts");
+  const { utf8ByteOffsetToStringOffset } = await import("../frontend/domain/section-links.ts");
+  assert.equal(isCanonicalSectionUuid(SECTION_ANCHOR), true);
+  assert.equal(isCanonicalSectionUuid("not-a-uuid"), false);
+  const raw = "\uFEFF# 제목 😀\r\n\r\n## 다음\n";
+  const encoder = new TextEncoder();
+  const boundaries = [];
+  for (let index = 0; index <= raw.length; ) {
+    boundaries.push(index);
+    if (index === raw.length) break;
+    const codePoint = raw.codePointAt(index) ?? 0;
+    index += codePoint > 0xffff ? 2 : 1;
+  }
+  for (const charOffset of boundaries) {
+    const byteOffset = encoder.encode(raw.slice(0, charOffset)).length;
+    assert.equal(utf8ByteOffsetToStringOffset(raw, byteOffset), charOffset);
+  }
+  assert.equal(utf8ByteOffsetToStringOffset("\uFEFFCafe\u0301", 6), 4);
+});
