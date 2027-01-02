@@ -1547,6 +1547,50 @@ async function assertNoOverflow(page, label) {
   assert.equal(fits, true, `horizontal overflow: ${label}`);
 }
 
+async function assertUncertainButtonBounds(page, panel, label) {
+  const metrics = await page.evaluate(() => {
+    const panelEl = document.querySelector(".meeting-recording");
+    const scroll = document.querySelector("#main .scroll");
+    const uncertain = panelEl?.querySelector('[data-meeting-adopt-uncertain="true"]');
+    const button = uncertain?.querySelector('[data-meeting-adopt-recheck="true"]');
+    if (!panelEl || !scroll || !uncertain || !button) return null;
+    const buttonRect = button.getBoundingClientRect();
+    const uncertainRect = uncertain.getBoundingClientRect();
+    const scrollRect = scroll.getBoundingClientRect();
+    return {
+      buttonLeft: buttonRect.left,
+      buttonRight: buttonRect.right,
+      uncertainLeft: uncertainRect.left,
+      uncertainRight: uncertainRect.right,
+      scrollRight: scrollRect.right,
+      viewportWidth: window.innerWidth,
+      scrollWidth: scroll.scrollWidth,
+      clientWidth: scroll.clientWidth,
+    };
+  });
+  assert.ok(metrics, `missing uncertain button bounds: ${label}`);
+  assert.ok(
+    metrics.buttonLeft >= metrics.uncertainLeft,
+    `acknowledgement button left edge ${metrics.buttonLeft} precedes container ${metrics.uncertainLeft}: ${label}`,
+  );
+  assert.ok(
+    metrics.buttonRight <= metrics.uncertainRight,
+    `acknowledgement button right edge ${metrics.buttonRight} exceeds container ${metrics.uncertainRight}: ${label}`,
+  );
+  assert.ok(
+    metrics.buttonRight <= metrics.scrollRight,
+    `acknowledgement button right edge ${metrics.buttonRight} exceeds scroll ${metrics.scrollRight}: ${label}`,
+  );
+  assert.ok(
+    metrics.buttonRight <= metrics.viewportWidth,
+    `acknowledgement button right edge ${metrics.buttonRight} exceeds viewport ${metrics.viewportWidth}: ${label}`,
+  );
+  assert.ok(
+    metrics.scrollWidth <= metrics.clientWidth,
+    `.scroll overflows horizontally (${metrics.scrollWidth} > ${metrics.clientWidth}): ${label}`,
+  );
+}
+
 async function assertNoAudioStorage(page, forbidden) {
   const storage = await page.evaluate(async () => {
     const databases = typeof indexedDB.databases === "function" ? await indexedDB.databases() : [];
@@ -3820,37 +3864,65 @@ async function runAdoptionFailClosed(browser) {
     assert.equal(h.requests.adoptionPreview.length, 1);
   });
 
-  await runAdoptionCase(browser, "adopt-post-append-refresh-403-preserves-success", {}, async ({ T, h, page, panel }) => {
-    const note = h.notes.get(NOTE_A);
-    const noteRev = note.rev;
-    await panel.locator("[data-meeting-adopt-append]").click();
-    const { sheet } = await waitForAdoptionPreview(page, panel);
-    await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
-    h.nextNoteGetError = {
-      noteId: NOTE_A,
+  for (const scenario of [
+    {
+      name: "adopt-post-append-refresh-403-preserves-success",
       status: 403,
       detail: "adoption_access_denied",
-    };
-    await sheet.locator("[data-meeting-adopt-confirm]").click();
-    const error = panel.locator('[data-meeting-adopt-error="true"]');
-    await error.filter({ hasText: T.meeting.adoptAccessDenied }).waitFor();
-    assert.equal(await error.getAttribute("data-meeting-adopt-code"), "adoption_access_denied");
-    await assertPanelClearedAfterAdoptionLoss(page, panel, "access");
-    const result = panel.locator('[data-meeting-adopt-result="true"]');
-    await result.waitFor();
-    assert.equal(await result.getAttribute("data-meeting-adopt-outcome"), "append");
-    assert.ok(
-      normalizeText(await result.innerText()).includes(normalizeText(T.meeting.adoptedAppend)),
-    );
-    assert.equal(await panel.locator("[data-meeting-adopt-refresh-warning]").count(), 0);
-    assert.ok(
-      normalizeText(await panel.innerText()).includes(normalizeText(T.meeting.adoptedAppend)),
-    );
-    assert.equal(h.requests.adoptionCommit.length, 1);
-    assert.equal(h.notes.get(NOTE_A).rev, noteRev + 1);
-    assert.ok(h.notes.get(NOTE_A).body.includes("회의 시작하겠습니다."));
-    assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
-  });
+      loss: "access",
+      code: "note_reload_forbidden",
+    },
+    {
+      name: "adopt-post-append-refresh-404-preserves-success",
+      status: 404,
+      detail: "Note not found or outside permitted scope",
+      loss: "missing",
+      code: "note_reload_not_found",
+    },
+    {
+      name: "adopt-post-append-refresh-410-preserves-success",
+      status: 410,
+      detail: "Note draft expired",
+      loss: "expired",
+      code: "note_reload_gone",
+    },
+  ]) {
+    await runAdoptionCase(browser, scenario.name, {}, async ({ T, h, page, panel }) => {
+      const note = h.notes.get(NOTE_A);
+      const noteRev = note.rev;
+      await panel.locator("[data-meeting-adopt-append]").click();
+      const { sheet } = await waitForAdoptionPreview(page, panel);
+      await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+      h.nextNoteGetError = {
+        noteId: NOTE_A,
+        status: scenario.status,
+        detail: scenario.detail,
+      };
+      await sheet.locator("[data-meeting-adopt-confirm]").click();
+      const error = panel.locator('[data-meeting-adopt-error="true"]');
+      await error.filter({ hasText: T.meeting.adoptNoteReloadFailed }).waitFor();
+      assert.equal(await error.getAttribute("data-meeting-adopt-code"), scenario.code);
+      await assertPanelClearedAfterAdoptionLoss(page, panel, scenario.loss);
+      const result = panel.locator('[data-meeting-adopt-result="true"]');
+      await result.waitFor();
+      assert.equal(await result.getAttribute("data-meeting-adopt-outcome"), "append");
+      assert.ok(
+        normalizeText(await result.innerText()).includes(normalizeText(T.meeting.adoptedAppend)),
+      );
+      assert.equal(await panel.locator("[data-meeting-adopt-refresh-warning]").count(), 0);
+      const panelText = normalizeText(await panel.innerText());
+      assert.ok(panelText.includes(normalizeText(T.meeting.adoptNoteReloadFailed)));
+      assert.ok(panelText.includes(normalizeText(T.meeting.adoptedAppend)));
+      assert.equal(panelText.includes(normalizeText(T.meeting.adoptAccessDenied)), false);
+      assert.equal(panelText.includes(normalizeText(T.meeting.notFound)), false);
+      assert.equal(panelText.includes(normalizeText(T.meeting.adoptExpired)), false);
+      assert.equal(panelText.includes(normalizeText(T.meeting.adoptRecoveryRequired)), false);
+      assert.equal(h.requests.adoptionCommit.length, 1);
+      assert.equal(h.notes.get(NOTE_A).rev, noteRev + 1);
+      assert.ok(h.notes.get(NOTE_A).body.includes("회의 시작하겠습니다."));
+      assert.equal(h.requests.notePut.length + h.requests.notePost.length, 0);
+    });
+  }
 
   await runAdoptionCase(browser, "adopt-409-policy-changed", {}, async ({ T, h, page, panel }) => {
     await panel.locator("[data-meeting-adopt-create]").click();
@@ -4185,6 +4257,33 @@ async function runAdoptionUncertainCopy(browser) {
           `[data-meeting-adopt-${mode}]`,
         );
         assert.equal((await sessionStorageUncertaintyEntries(page)).length, 0);
+      },
+    );
+  }
+}
+
+async function runAdoptionUncertainMobileBounds(browser) {
+  for (const lang of ["en", "ko"]) {
+    await runAdoptionCase(
+      browser,
+      `adopt-uncertain-mobile-bounds-${lang}`,
+      { lang, width: 390, height: 844 },
+      async ({ T, h, page, panel }) => {
+        await panel.locator("[data-meeting-adopt-create]").click();
+        const { sheet } = await waitForAdoptionPreview(page, panel);
+        h.adoptionCommitTruncated = true;
+        await sheet.locator("[data-meeting-adopt-confirm-checkbox]").check();
+        await sheet.locator("[data-meeting-adopt-confirm]").click();
+        const uncertain = panel.locator('[data-meeting-adopt-uncertain="true"]');
+        await uncertain.waitFor();
+        assert.equal(await uncertain.getAttribute("data-meeting-adopt-uncertain-mode"), "create");
+        assert.ok(
+          normalizeText(await uncertain.innerText()).includes(
+            normalizeText(T.meeting.adoptUncertainCreate),
+          ),
+        );
+        await assertUncertainButtonBounds(page, panel, `${lang} 390x844 uncertain`);
+        await assertNoOverflow(page, `${lang} 390x844 uncertain`);
       },
     );
   }
@@ -4619,6 +4718,7 @@ async function runAdoptionGuards(browser) {
   await runAdoptionResponseMismatch(browser);
   await runAdoptionFailClosed(browser);
   await runAdoptionUncertainCopy(browser);
+  await runAdoptionUncertainMobileBounds(browser);
   await runAdoptionUncertainClearedOnWorkspaceSwitch(browser);
   await runAdoptionEditorGuards(browser);
   await runAdoptionReloadGuard(browser);

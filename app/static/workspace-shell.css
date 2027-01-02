@@ -898,6 +898,7 @@ button.nav-section:hover { background: var(--hover); color: var(--ink); }
 .meeting-adopt-uncertain { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; min-width: 0; padding: 9px 10px; border: 1px solid var(--warn); border-radius: var(--r-control); background: var(--warn-soft); }
 .meeting-adopt-uncertain > b { font-size: 12.5px; font-weight: 600; color: var(--ink); }
 .meeting-adopt-uncertain .meeting-warning { border: 0; padding: 0; background: transparent; }
+.meeting-adopt-uncertain .btn { max-width: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere; text-align: center; }
 @media (max-width: 699px) {
   .meeting-grid, .meeting-label-grid, .meeting-adopt-flags { grid-template-columns: minmax(0, 1fr); }
   .meeting-key-row .field { flex-basis: 100%; }

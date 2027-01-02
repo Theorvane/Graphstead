@@ -1075,6 +1075,8 @@ export const en: TranslationResources = {
       "The transcript was appended, but this editor changed before it could refresh. Reload this note before saving.",
     adoptRefreshPartial:
       "The transcript was appended, but the note could not be refreshed. Reload this note before saving.",
+    adoptNoteReloadFailed:
+      "The transcript was added, but the note could not be reloaded. The transcript panel was cleared; reload the note to view the update.",
     adoptStale:
       "This preview is stale because the note, recording, audience, or policy changed. Start a fresh preview and confirm again before adding the transcript.",
     adoptExpired:
