@@ -826,7 +826,7 @@ function isExactSectionKeys(item: Record<string, unknown>, keys: readonly string
     keys.every((key) => Object.prototype.hasOwnProperty.call(item, key))
   );
 }
-function isSectionPending(value: unknown): value is HeadingPending {
+export function isSectionPending(value: unknown): value is HeadingPending {
   if (!isSectionRecord(value)) return false;
   const keys =
     value.rev === undefined
@@ -840,9 +840,6 @@ function isSectionPending(value: unknown): value is HeadingPending {
     isCanonicalSectionUuid(value.note_id) &&
     (value.rev === undefined || isSectionPositiveInt(value.rev))
   );
-}
-export function isHeadingPending(value: unknown): value is HeadingPending {
-  return isSectionPending(value);
 }
 function isSectionLabelMode(value: unknown): value is SectionLinkLabelMode {
   return value === "live" || value === "static";

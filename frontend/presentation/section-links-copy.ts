@@ -42,7 +42,6 @@ export const SECTION_LINKS_COPY = {
     noSources: "No visible pages.",
     liveCaption: "Live heading title",
     staticCaption: "Custom caption",
-    refreshChanged: "Section backlinks changed and were refreshed.",
     openSource: "Open {{title}}",
     repairLink: "Repair link",
     copyHeadingLink: "Copy heading link",
@@ -68,6 +67,8 @@ export const SECTION_LINKS_COPY = {
     repairLinkVersion: "Link version {{version}}",
     repairStaleMoved: "This link already moved to another section. Close and reopen it to review.",
     repairStaleGone: "This link no longer exists.",
+    repairStaleInconclusive:
+      "Could not verify the current link binding. Close and reopen to retry.",
     sourceRevision: "Source revision {{rev}}",
   },
   ko: {
@@ -112,7 +113,6 @@ export const SECTION_LINKS_COPY = {
     noSources: "표시할 문서가 없습니다.",
     liveCaption: "현재 제목",
     staticCaption: "사용자 캡션",
-    refreshChanged: "섹션 백링크가 바뀌어 새로고침했습니다.",
     openSource: "{{title}} 열기",
     repairLink: "링크 복구",
     copyHeadingLink: "제목 링크 복사",
@@ -138,6 +138,7 @@ export const SECTION_LINKS_COPY = {
     repairLinkVersion: "링크 버전 {{version}}",
     repairStaleMoved: "이 링크는 이미 다른 섹션으로 이동했습니다. 닫고 다시 열어 확인하세요.",
     repairStaleGone: "이 링크는 더 이상 존재하지 않습니다.",
+    repairStaleInconclusive: "현재 링크 연결을 확인하지 못했습니다. 닫고 다시 열어 재시도하세요.",
     sourceRevision: "원본 버전 {{rev}}",
   },
 } as const;

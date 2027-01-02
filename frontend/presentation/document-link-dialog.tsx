@@ -73,6 +73,7 @@ export function DocumentLinkDialog({
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [successLink, setSuccessLink] = useState<SectionLink | null>(null);
+  const [deniedTargets, setDeniedTargets] = useState<Set<string>>(() => new Set());
   const [feedback, setFeedback] = useState<{
     tone: "error" | "success" | "info";
     text: string;
@@ -81,6 +82,8 @@ export function DocumentLinkDialog({
   const headingCtrl = useRef<AbortController | null>(null);
   const createCtrl = useRef<AbortController | null>(null);
   const featureCtrl = useRef<AbortController | null>(null);
+  const notesRef = useRef(notes);
+  const activeTarget = target && notes.some((note) => note.id === target.id) ? target : null;
 
   const featureAvailable = Boolean(
     sectionLinkSource &&
@@ -169,6 +172,25 @@ export function DocumentLinkDialog({
   }, [sectionLinkSource?.noteId, sectionLinkSource?.rev]);
 
   useEffect(() => {
+    if (notesRef.current === notes) return;
+    notesRef.current = notes;
+    setDeniedTargets((previous) => (previous.size > 0 ? new Set() : previous));
+  }, [notes]);
+
+  useEffect(() => {
+    if (!open || !target) return;
+    if (notes.some((note) => note.id === target.id)) return;
+    headingSeq.current += 1;
+    headingCtrl.current?.abort();
+    headingCtrl.current = null;
+    createCtrl.current?.abort();
+    createCtrl.current = null;
+    clearSectionState();
+    setBusy(false);
+    setFeedback(null);
+  }, [open, notes, target?.id]);
+
+  useEffect(() => {
     if (sectionLinkSource) return;
     setMode("document");
     setTarget(null);
@@ -190,6 +212,8 @@ export function DocumentLinkDialog({
     headingSeq.current += 1;
     headingCtrl.current?.abort();
     headingCtrl.current = null;
+    createCtrl.current?.abort();
+    createCtrl.current = null;
     setTarget(null);
     setHeadingStatus("idle");
     setHeadings([]);
@@ -251,6 +275,7 @@ export function DocumentLinkDialog({
       if (seq !== headingSeq.current || ctrl.signal.aborted) return;
       const status = errorStatus(error);
       if (status === 401 || status === 403 || status === 404) {
+        setDeniedTargets((previous) => new Set(previous).add(note.id));
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;
@@ -283,6 +308,7 @@ export function DocumentLinkDialog({
         sourceNote.deleted ||
         sourceNote.rev < 1
       ) {
+        setDeniedTargets((previous) => new Set(previous).add(target.id));
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         setBusy(false);
@@ -296,6 +322,7 @@ export function DocumentLinkDialog({
         return;
       }
       if (!("headings" in result) || result.note_id !== target.id) {
+        setDeniedTargets((previous) => new Set(previous).add(target.id));
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         setBusy(false);
@@ -316,6 +343,7 @@ export function DocumentLinkDialog({
       setBusy(false);
       const status = errorStatus(error);
       if (status === 401 || status === 403 || status === 404) {
+        setDeniedTargets((previous) => new Set(previous).add(target.id));
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;
@@ -389,6 +417,7 @@ export function DocumentLinkDialog({
         return;
       }
       if (status === 401 || status === 403 || status === 404) {
+        setDeniedTargets((previous) => new Set(previous).add(target.id));
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;
@@ -425,7 +454,9 @@ export function DocumentLinkDialog({
     buttons[next]?.focus();
   }
 
-  const showSectionPane = sectionEnabled && mode === "section" && target !== null;
+  const showSectionPane = sectionEnabled && mode === "section" && activeTarget !== null;
+  const pickerNotes =
+    deniedTargets.size > 0 ? notes.filter((note) => !deniedTargets.has(note.id)) : notes;
   const pickerFeedback =
     mode === "section" && target === null && feedback ? (
       <p
@@ -495,7 +526,7 @@ export function DocumentLinkDialog({
           <Dialog.Description className="vh">
             {t("common.modalDescription", { title: t("notion.wikiLinkPickerTitle") })}
           </Dialog.Description>
-          {showSectionPane ? (
+          {showSectionPane && activeTarget ? (
             <div className="move-panel section-picker">
               <header>
                 <h2>{copy.sectionPickerTitle}</h2>
@@ -510,7 +541,7 @@ export function DocumentLinkDialog({
                 </button>
               </header>
               <p className="section-picker-selected">
-                {sectionLinksText(copy, "selectedDocument", { title: target.title })}
+                {sectionLinksText(copy, "selectedDocument", { title: activeTarget.title })}
               </p>
               {headingStatus === "loading" && (
                 <p className="section-picker-status" role="status">
@@ -527,7 +558,7 @@ export function DocumentLinkDialog({
                       type="button"
                       className="btn line"
                       onClick={() =>
-                        void loadHeadings(target, { keepSelection: Boolean(selectedHeading) })
+                        void loadHeadings(activeTarget, { keepSelection: Boolean(selectedHeading) })
                       }
                     >
                       {copy.retry}
@@ -555,7 +586,7 @@ export function DocumentLinkDialog({
                       type="button"
                       className="btn line"
                       onClick={() =>
-                        void loadHeadings(target, { keepSelection: Boolean(selectedHeading) })
+                        void loadHeadings(activeTarget, { keepSelection: Boolean(selectedHeading) })
                       }
                     >
                       {copy.retry}
@@ -610,7 +641,7 @@ export function DocumentLinkDialog({
                       className="section-heading-list"
                       role="group"
                       aria-label={sectionLinksText(copy, "headingListLabel", {
-                        title: target.title,
+                        title: activeTarget.title,
                       })}
                       onKeyDown={handleHeadingKeys}
                     >
@@ -745,7 +776,7 @@ export function DocumentLinkDialog({
             </div>
           ) : (
             <WikiLinkPickerPanel
-              notes={notes}
+              notes={pickerNotes}
               currentId={currentId}
               aboveInput={pickerHeader}
               closeOnSelect={mode !== "section"}

@@ -2,7 +2,7 @@ import type { WikiClient, ClientOptions, SessionBindings } from "../../contracts
 import {
   isHeadingAnchorList,
   isHeadingAnchorLive,
-  isHeadingPending,
+  isSectionPending,
   isHeadingAnchorRetired,
   isMeetingAdoptionCommitResult,
   isMeetingAdoptionPreview,
@@ -104,7 +104,7 @@ async function readSectionResponse(
   if (payload === null || payload === undefined) throw unreadableSectionLinks();
   if (route.kind === "headings" && method === "GET") {
     if (status === 202) {
-      if (!isHeadingPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+      if (!isSectionPending(payload) || !sameSectionId(payload.note_id, route.noteId))
         throw unreadableSectionLinks();
       return payload;
     }
@@ -118,7 +118,7 @@ async function readSectionResponse(
   }
   if (route.kind === "heading" && method === "GET") {
     if (status === 202) {
-      if (!isHeadingPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+      if (!isSectionPending(payload) || !sameSectionId(payload.note_id, route.noteId))
         throw unreadableSectionLinks();
       return payload;
     }
@@ -133,7 +133,7 @@ async function readSectionResponse(
   }
   if (route.kind === "backlinks" && method === "GET") {
     if (status === 202) {
-      if (!isHeadingPending(payload) || !sameSectionId(payload.note_id, route.noteId))
+      if (!isSectionPending(payload) || !sameSectionId(payload.note_id, route.noteId))
         throw unreadableSectionLinks();
       return payload;
     }

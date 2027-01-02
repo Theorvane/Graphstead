@@ -34,9 +34,7 @@ interface GroupPageState {
   expanded: boolean;
   entries: SectionBacklinkEntry[] | null;
   loading: boolean;
-  conflict: boolean;
   error: boolean;
-  notice: boolean;
   hasMore: boolean;
   nextCursor: string | null;
 }
@@ -71,9 +69,7 @@ function emptyGroupPage(expanded: boolean): GroupPageState {
     expanded,
     entries: null,
     loading: false,
-    conflict: false,
     error: false,
-    notice: false,
     hasMore: false,
     nextCursor: null,
   };
@@ -279,7 +275,12 @@ export function SectionBacklinksPanel({
           setSourcePermissions((previous) => ({ ...previous, [sourceId]: writable }));
         } catch (error) {
           if (!current(ctrl)) return;
-          if (errorStatus(error) === 401) return;
+          const status = errorStatus(error);
+          if (status === 401) return;
+          if (status === 403 || status === 404) {
+            reloadFresh();
+            return;
+          }
           permissionDone.current.add(sourceId);
           setSourcePermissions((previous) => ({ ...previous, [sourceId]: false }));
         } finally {
@@ -321,9 +322,7 @@ export function SectionBacklinksPanel({
           expanded: page?.expanded ?? true,
           entries: cursor ? (page?.entries ?? null) : null,
           loading: true,
-          conflict: false,
           error: false,
-          notice: false,
           hasMore: cursor ? (page?.hasMore ?? false) : false,
           nextCursor: cursor ? (page?.nextCursor ?? null) : null,
         },
@@ -371,8 +370,6 @@ export function SectionBacklinksPanel({
             entries: merged,
             loading: false,
             error: false,
-            conflict: false,
-            notice: false,
             hasMore: page.has_more,
             nextCursor: page.next_cursor,
           },
@@ -397,8 +394,7 @@ export function SectionBacklinksPanel({
             ...emptyGroupPage(prior?.expanded ?? true),
             ...prior,
             loading: false,
-            error: status !== 409,
-            conflict: status === 409,
+            error: true,
           },
         };
       });
@@ -443,6 +439,7 @@ export function SectionBacklinksPanel({
     if (repairActiveToken.current !== token) return;
     repairActiveToken.current = 0;
     hidePanel();
+    onNotify?.(copy.unavailable);
   }
 
   function repairCompleted(token: number, message: string) {
@@ -453,189 +450,205 @@ export function SectionBacklinksPanel({
     setReloadTick((tick) => tick + 1);
   }
 
-  if (suppressed || summary.kind === "hidden" || summary.kind === "loading") return null;
+  function revalidateKeepRepair() {
+    summarySeq.current += 1;
+    summaryCtrl.current?.abort();
+    summaryCtrl.current = null;
+    abortGroups();
+    abortSourcePermissions();
+    groupSeq.current.clear();
+    setSummary({ kind: "loading" });
+    setGroupPages({});
+    setSourcePermissions({});
+    setReloadTick((tick) => tick + 1);
+  }
+
+  function repairBindingStale(token: number) {
+    if (repairActiveToken.current !== token) return;
+    revalidateKeepRepair();
+  }
+
+  if (suppressed) return null;
+  const showPanel = summary.kind !== "hidden" && summary.kind !== "loading";
   const readyGroups = summary.kind === "ready" ? summary.groups : [];
 
   return (
     <>
-      <KnowledgeSection
-        title={copy.sectionBacklinksTitle}
-        count={summary.kind === "ready" ? readyGroups.length : undefined}
-      >
-        <div className="section-backlinks" data-section-backlinks="true">
-          {summary.kind === "pending" && (
-            <div className="section-pending">
-              <p className="section-picker-status" role="status">
-                {copy.pendingHeading}
-              </p>
-              <button type="button" className="btn line" onClick={() => reloadFresh()}>
-                {copy.retry}
-              </button>
-            </div>
-          )}
-          {summary.kind === "error" && (
-            <div className="section-pending">
-              <p className="section-feedback" role="alert" data-tone="error">
-                {copy.loadError}
-              </p>
-              <button type="button" className="btn line" onClick={() => reloadFresh()}>
-                {copy.retry}
-              </button>
-            </div>
-          )}
-          {summary.kind === "ready" && readyGroups.length === 0 && (
-            <p className="none">{copy.noSectionBacklinks}</p>
-          )}
-          {summary.kind === "ready" &&
-            readyGroups.map((group) => {
-              const page = groupPages[group.anchor_id];
-              const expanded = page?.expanded ?? false;
-              const title = groupTitle(group, copy);
-              const entriesId = `section-backlinks-${group.anchor_id}`;
-              return (
-                <div
-                  className="section-group"
-                  data-section-group={group.anchor_id}
-                  data-state={group.state}
-                  key={group.anchor_id}
-                >
-                  <div className="section-group-header">
-                    <button
-                      type="button"
-                      className="section-group-toggle"
-                      aria-expanded={expanded}
-                      aria-controls={entriesId}
-                      aria-label={sectionLinksText(copy, "groupLabel", { title })}
-                      onClick={() => toggleGroup(group)}
-                    >
-                      <span className="section-group-title">
-                        <span className="section-group-chevron" aria-hidden="true">
-                          {expanded ? "▾" : "▸"}
+      {showPanel && (
+        <KnowledgeSection
+          title={copy.sectionBacklinksTitle}
+          count={summary.kind === "ready" ? readyGroups.length : undefined}
+        >
+          <div className="section-backlinks" data-section-backlinks="true">
+            {summary.kind === "pending" && (
+              <div className="section-pending">
+                <p className="section-picker-status" role="status">
+                  {copy.pendingHeading}
+                </p>
+                <button type="button" className="btn line" onClick={() => reloadFresh()}>
+                  {copy.retry}
+                </button>
+              </div>
+            )}
+            {summary.kind === "error" && (
+              <div className="section-pending">
+                <p className="section-feedback" role="alert" data-tone="error">
+                  {copy.loadError}
+                </p>
+                <button type="button" className="btn line" onClick={() => reloadFresh()}>
+                  {copy.retry}
+                </button>
+              </div>
+            )}
+            {summary.kind === "ready" && readyGroups.length === 0 && (
+              <p className="none">{copy.noSectionBacklinks}</p>
+            )}
+            {summary.kind === "ready" &&
+              readyGroups.map((group) => {
+                const page = groupPages[group.anchor_id];
+                const expanded = page?.expanded ?? false;
+                const title = groupTitle(group, copy);
+                const entriesId = `section-backlinks-${group.anchor_id}`;
+                return (
+                  <div
+                    className="section-group"
+                    data-section-group={group.anchor_id}
+                    data-state={group.state}
+                    key={group.anchor_id}
+                  >
+                    <div className="section-group-header">
+                      <button
+                        type="button"
+                        className="section-group-toggle"
+                        aria-expanded={expanded}
+                        aria-controls={entriesId}
+                        aria-label={sectionLinksText(copy, "groupLabel", { title })}
+                        onClick={() => toggleGroup(group)}
+                      >
+                        <span className="section-group-title">
+                          <span className="section-group-chevron" aria-hidden="true">
+                            {expanded ? "▾" : "▸"}
+                          </span>
+                          <span>{title}</span>
                         </span>
-                        <span>{title}</span>
-                      </span>
-                      <span className="section-group-meta">
-                        <span className="section-group-count">
-                          {sectionLinksText(copy, "sectionBacklinksCount", {
-                            count: group.source_count,
-                          })}
-                        </span>
-                        {group.state !== "live" && group.retired_rev !== null && (
-                          <span>
-                            {sectionLinksText(copy, "retiredAtRevision", {
-                              rev: group.retired_rev,
+                        <span className="section-group-meta">
+                          <span className="section-group-count">
+                            {sectionLinksText(copy, "sectionBacklinksCount", {
+                              count: group.source_count,
                             })}
                           </span>
-                        )}
-                      </span>
-                    </button>
-                    {group.state === "live" && onResolveAnchor && (
-                      <button
-                        type="button"
-                        className="section-copy-link section-jump-link"
-                        aria-label={copy.jumpToHeading}
-                        title={copy.jumpToHeading}
-                        onClick={() => onResolveAnchor(group.anchor_id)}
-                      >
-                        <span aria-hidden="true">▸</span>
-                      </button>
-                    )}
-                    {group.state === "live" && onCopyHeadingLink && (
-                      <button
-                        type="button"
-                        className="section-copy-link"
-                        aria-label={copy.copyHeadingLink}
-                        title={copy.copyHeadingLink}
-                        onClick={() => onCopyHeadingLink(group.anchor_id)}
-                      >
-                        <span aria-hidden="true">⧉</span>
-                      </button>
-                    )}
-                  </div>
-                  {expanded && (
-                    <div className="section-entries" id={entriesId}>
-                      {page?.notice && (
-                        <p className="section-panel-note" role="status">
-                          {copy.refreshChanged}
-                        </p>
-                      )}
-                      {page?.loading && page.entries === null && (
-                        <p className="section-panel-note" role="status">
-                          {copy.loading}
-                        </p>
-                      )}
-                      {(page?.conflict || page?.error) && (
-                        <div className="section-pending">
-                          <p className="section-feedback" role="alert" data-tone="error">
-                            {page.conflict ? copy.conflict : copy.loadError}
-                          </p>
-                          <button
-                            type="button"
-                            className="btn line"
-                            onClick={() => void loadGroup(group.anchor_id, null)}
-                          >
-                            {copy.retry}
-                          </button>
-                        </div>
-                      )}
-                      {page?.entries?.length === 0 && page.entries !== null && (
-                        <p className="none">{copy.noSources}</p>
-                      )}
-                      {page?.entries?.map((entry) => {
-                        const label =
-                          entry.label_mode === "static"
-                            ? (entry.caption ?? "")
-                            : (group.title ?? copy.liveCaption);
-                        return (
-                          <div className="section-entry" key={entry.link_id}>
-                            <button
-                              type="button"
-                              className="section-entry-open"
-                              aria-label={sectionLinksText(copy, "openSource", {
-                                title: entry.source_title,
+                          {group.state !== "live" && group.retired_rev !== null && (
+                            <span>
+                              {sectionLinksText(copy, "retiredAtRevision", {
+                                rev: group.retired_rev,
                               })}
-                              onClick={() => onOpenNote(entry.source_note_id)}
-                            >
-                              <b>{entry.source_title}</b>
-                              <span>
-                                {entry.label_mode === "static"
-                                  ? copy.staticCaption
-                                  : copy.liveCaption}
-                                {" · "}
-                                {label}
-                              </span>
-                            </button>
-                            {group.state !== "live" &&
-                              sourcePermissions[entry.source_note_id] === true && (
-                                <button
-                                  type="button"
-                                  className="section-repair-button"
-                                  aria-label={`${copy.repairLink}: ${entry.source_title}`}
-                                  onClick={(event) => openRepair(event, entry, group)}
-                                >
-                                  {copy.repairLink}
-                                </button>
-                              )}
-                          </div>
-                        );
-                      })}
-                      {page?.hasMore && page.nextCursor && (
+                            </span>
+                          )}
+                        </span>
+                      </button>
+                      {group.state === "live" && onResolveAnchor && (
                         <button
                           type="button"
-                          className="btn line section-load-more"
-                          disabled={page.loading}
-                          onClick={() => void loadGroup(group.anchor_id, page.nextCursor)}
+                          className="section-copy-link section-jump-link"
+                          aria-label={copy.jumpToHeading}
+                          title={copy.jumpToHeading}
+                          onClick={() => onResolveAnchor(group.anchor_id)}
                         >
-                          {page.loading ? copy.loading : copy.loadMore}
+                          <span aria-hidden="true">▸</span>
+                        </button>
+                      )}
+                      {group.state === "live" && onCopyHeadingLink && (
+                        <button
+                          type="button"
+                          className="section-copy-link"
+                          aria-label={copy.copyHeadingLink}
+                          title={copy.copyHeadingLink}
+                          onClick={() => onCopyHeadingLink(group.anchor_id)}
+                        >
+                          <span aria-hidden="true">⧉</span>
                         </button>
                       )}
                     </div>
-                  )}
-                </div>
-              );
-            })}
-        </div>
-      </KnowledgeSection>
+                    {expanded && (
+                      <div className="section-entries" id={entriesId}>
+                        {page?.loading && page.entries === null && (
+                          <p className="section-panel-note" role="status">
+                            {copy.loading}
+                          </p>
+                        )}
+                        {page?.error && (
+                          <div className="section-pending">
+                            <p className="section-feedback" role="alert" data-tone="error">
+                              {copy.loadError}
+                            </p>
+                            <button
+                              type="button"
+                              className="btn line"
+                              onClick={() => void loadGroup(group.anchor_id, null)}
+                            >
+                              {copy.retry}
+                            </button>
+                          </div>
+                        )}
+                        {page?.entries?.length === 0 && page.entries !== null && (
+                          <p className="none">{copy.noSources}</p>
+                        )}
+                        {page?.entries?.map((entry) => {
+                          const label =
+                            entry.label_mode === "static"
+                              ? (entry.caption ?? "")
+                              : (group.title ?? copy.liveCaption);
+                          return (
+                            <div className="section-entry" key={entry.link_id}>
+                              <button
+                                type="button"
+                                className="section-entry-open"
+                                aria-label={sectionLinksText(copy, "openSource", {
+                                  title: entry.source_title,
+                                })}
+                                onClick={() => onOpenNote(entry.source_note_id)}
+                              >
+                                <b>{entry.source_title}</b>
+                                <span>
+                                  {entry.label_mode === "static"
+                                    ? copy.staticCaption
+                                    : copy.liveCaption}
+                                  {" · "}
+                                  {label}
+                                </span>
+                              </button>
+                              {group.state !== "live" &&
+                                sourcePermissions[entry.source_note_id] === true && (
+                                  <button
+                                    type="button"
+                                    className="section-repair-button"
+                                    aria-label={`${copy.repairLink}: ${entry.source_title}`}
+                                    onClick={(event) => openRepair(event, entry, group)}
+                                  >
+                                    {copy.repairLink}
+                                  </button>
+                                )}
+                            </div>
+                          );
+                        })}
+                        {page?.hasMore && page.nextCursor && (
+                          <button
+                            type="button"
+                            className="btn line section-load-more"
+                            disabled={page.loading}
+                            onClick={() => void loadGroup(group.anchor_id, page.nextCursor)}
+                          >
+                            {page.loading ? copy.loading : copy.loadMore}
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+          </div>
+        </KnowledgeSection>
+      )}
       {repair && (
         <SectionRepairDialog
           key={repair.token}
@@ -653,6 +666,7 @@ export function SectionBacklinksPanel({
             setRepair(null);
             if (opener?.isConnected) opener.focus();
           }}
+          onBindingStale={(token) => repairBindingStale(token)}
           onDenied={(token) => repairDenied(token)}
           onCompleted={(token, message) => repairCompleted(token, message)}
         />
@@ -668,6 +682,7 @@ function SectionRepairDialog({
   copy,
   onRequestClose,
   onCloseAutoFocus,
+  onBindingStale,
   onDenied,
   onCompleted,
 }: {
@@ -677,6 +692,7 @@ function SectionRepairDialog({
   copy: ReturnType<typeof sectionLinksCopy>;
   onRequestClose: () => void;
   onCloseAutoFocus: (token: number) => void;
+  onBindingStale: (token: number) => void;
   onDenied: (token: number) => void;
   onCompleted: (token: number, message: string) => void;
 }) {
@@ -697,7 +713,7 @@ function SectionRepairDialog({
     label_mode: target.entry.label_mode,
     caption: target.entry.caption,
   });
-  const [staleBinding, setStaleBinding] = useState<"moved" | "gone" | null>(null);
+  const [staleBinding, setStaleBinding] = useState<"moved" | "gone" | "inconclusive" | null>(null);
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [removeConfirm, setRemoveConfirm] = useState(false);
@@ -710,6 +726,7 @@ function SectionRepairDialog({
   const patchCtrl = useRef<AbortController | null>(null);
   const deleteCtrl = useRef<AbortController | null>(null);
   const mutationSeq = useRef(0);
+  const pendingRefreshRef = useRef(false);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedAnchorId;
   const mountedRef = useRef(false);
@@ -739,6 +756,7 @@ function SectionRepairDialog({
     setSourceTitle("");
     setStaleBinding(null);
     setFeedback(null);
+    pendingRefreshRef.current = false;
     setStatus("error");
   }
 
@@ -749,8 +767,10 @@ function SectionRepairDialog({
     | { kind: "found"; entry: SectionBacklinkEntry; anchorId: string }
     | { kind: "notfound" }
     | { kind: "pending" }
+    | { kind: "inconclusive" }
   > {
     let cursor: string | null = null;
+    let exhausted = false;
     for (let pageIndex = 0; pageIndex < 50; pageIndex += 1) {
       let path = `/notes/${encodeURIComponent(target.targetNoteId)}/section-backlinks?anchor=${encodeURIComponent(anchorId)}&limit=100`;
       if (cursor) path += `&cursor=${encodeURIComponent(cursor)}`;
@@ -764,29 +784,26 @@ function SectionRepairDialog({
             entry.source_note_id.toLowerCase() === target.entry.source_note_id.toLowerCase(),
         );
         if (found) return { kind: "found", entry: found, anchorId };
-        if (!result.has_more || !result.next_cursor) break;
+        if (!result.has_more || !result.next_cursor) {
+          exhausted = true;
+          break;
+        }
         cursor = result.next_cursor;
       } catch (error) {
         if (errorStatus(error) === 404) return { kind: "notfound" };
         throw error;
       }
     }
-    return { kind: "notfound" };
+    return exhausted ? { kind: "notfound" } : { kind: "inconclusive" };
   }
 
   async function readAuthorizedBinding(ctrl: AbortController) {
     const old = await scanAnchorForBinding(ctrl, target.group.anchor_id);
     if (old.kind !== "notfound") return old;
-    let summary: SectionBacklinksResult;
-    try {
-      summary = await api<SectionBacklinksResult>(
-        `/notes/${encodeURIComponent(target.targetNoteId)}/section-backlinks`,
-        { signal: ctrl.signal },
-      );
-    } catch (error) {
-      if (errorStatus(error) === 404) return { kind: "notfound" as const };
-      throw error;
-    }
+    const summary = await api<SectionBacklinksResult>(
+      `/notes/${encodeURIComponent(target.targetNoteId)}/section-backlinks`,
+      { signal: ctrl.signal },
+    );
     if ("status" in summary) return { kind: "pending" as const };
     if (!("groups" in summary)) return { kind: "notfound" as const };
     for (const group of summary.groups) {
@@ -798,6 +815,7 @@ function SectionRepairDialog({
   }
 
   async function loadData(keepSelection: boolean, keepId?: string | null) {
+    pendingRefreshRef.current = false;
     const seq = ++seqRef.current;
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -870,6 +888,7 @@ function SectionRepairDialog({
 
   async function refreshData() {
     if (busy || !openRef.current) return;
+    pendingRefreshRef.current = false;
     const seq = ++seqRef.current;
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -896,6 +915,7 @@ function SectionRepairDialog({
         return;
       }
       if ("status" in headingResult) {
+        pendingRefreshRef.current = true;
         setSourceRev(source.rev);
         setStatus("pending");
         setBusy(false);
@@ -913,7 +933,16 @@ function SectionRepairDialog({
       setHeadingsRev(headingResult.rev);
       setHeadings(headingResult.headings);
       if (bindingResult.kind === "pending") {
+        pendingRefreshRef.current = true;
         setStatus("pending");
+        setBusy(false);
+        return;
+      }
+      if (bindingResult.kind === "inconclusive") {
+        setStaleBinding("inconclusive");
+        setConflict(false);
+        setRemoveConfirm(false);
+        setStatus("ready");
         setBusy(false);
         return;
       }
@@ -923,6 +952,7 @@ function SectionRepairDialog({
         setRemoveConfirm(false);
         setStatus("ready");
         setBusy(false);
+        onBindingStale(target.token);
         return;
       }
       if (
@@ -934,6 +964,7 @@ function SectionRepairDialog({
         setRemoveConfirm(false);
         setStatus("ready");
         setBusy(false);
+        onBindingStale(target.token);
         return;
       }
       setBinding({
@@ -988,6 +1019,7 @@ function SectionRepairDialog({
 
   useEffect(() => {
     if (open) return;
+    pendingRefreshRef.current = false;
     seqRef.current += 1;
     mutationSeq.current += 1;
     abortRef.current?.abort();
@@ -1148,6 +1180,14 @@ function SectionRepairDialog({
     }
   }
 
+  function retryPending() {
+    if (pendingRefreshRef.current) {
+      void refreshData();
+    } else {
+      void loadData(true, selectedRef.current);
+    }
+  }
+
   function handleHeadingKeys(event: React.KeyboardEvent<HTMLDivElement>) {
     if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
     const buttons = Array.from(
@@ -1230,11 +1270,7 @@ function SectionRepairDialog({
                 <p className="section-picker-status" role="status">
                   {copy.pendingHeading}
                 </p>
-                <button
-                  type="button"
-                  className="btn line"
-                  onClick={() => void loadData(true, selectedRef.current)}
-                >
+                <button type="button" className="btn line" onClick={() => retryPending()}>
                   {copy.retry}
                 </button>
               </div>
@@ -1244,11 +1280,7 @@ function SectionRepairDialog({
                 <p className="section-feedback" role="alert" data-tone="error">
                   {copy.loadError}
                 </p>
-                <button
-                  type="button"
-                  className="btn line"
-                  onClick={() => void loadData(true, selectedRef.current)}
-                >
+                <button type="button" className="btn line" onClick={() => retryPending()}>
                   {copy.retry}
                 </button>
               </div>
@@ -1262,7 +1294,11 @@ function SectionRepairDialog({
               (staleBinding ? (
                 <>
                   <p className="section-feedback" role="alert" data-tone="error">
-                    {staleBinding === "moved" ? copy.repairStaleMoved : copy.repairStaleGone}
+                    {staleBinding === "moved"
+                      ? copy.repairStaleMoved
+                      : staleBinding === "gone"
+                        ? copy.repairStaleGone
+                        : copy.repairStaleInconclusive}
                   </p>
                   <div className="section-repair-actions">
                     <button type="button" className="btn line" onClick={onRequestClose}>
