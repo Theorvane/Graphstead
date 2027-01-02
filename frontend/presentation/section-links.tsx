@@ -450,7 +450,8 @@ export function SectionBacklinksPanel({
     setReloadTick((tick) => tick + 1);
   }
 
-  function revalidateKeepRepair() {
+  function revalidateKeepRepair(token: number) {
+    if (repairActiveToken.current !== token) return;
     summarySeq.current += 1;
     summaryCtrl.current?.abort();
     summaryCtrl.current = null;
@@ -461,11 +462,6 @@ export function SectionBacklinksPanel({
     setGroupPages({});
     setSourcePermissions({});
     setReloadTick((tick) => tick + 1);
-  }
-
-  function repairBindingStale(token: number) {
-    if (repairActiveToken.current !== token) return;
-    revalidateKeepRepair();
   }
 
   if (suppressed) return null;
@@ -666,9 +662,9 @@ export function SectionBacklinksPanel({
             setRepair(null);
             if (opener?.isConnected) opener.focus();
           }}
-          onBindingStale={(token) => repairBindingStale(token)}
-          onDenied={(token) => repairDenied(token)}
-          onCompleted={(token, message) => repairCompleted(token, message)}
+          onBindingStale={revalidateKeepRepair}
+          onDenied={repairDenied}
+          onCompleted={repairCompleted}
         />
       )}
     </>
@@ -727,6 +723,7 @@ function SectionRepairDialog({
   const deleteCtrl = useRef<AbortController | null>(null);
   const mutationSeq = useRef(0);
   const pendingRefreshRef = useRef(false);
+  const refreshInFlightRef = useRef(false);
   const selectedRef = useRef<string | null>(null);
   selectedRef.current = selectedAnchorId;
   const mountedRef = useRef(false);
@@ -887,8 +884,9 @@ function SectionRepairDialog({
   }
 
   async function refreshData() {
-    if (busy || !openRef.current) return;
-    pendingRefreshRef.current = false;
+    if (busy || refreshInFlightRef.current || !openRef.current) return;
+    refreshInFlightRef.current = true;
+    pendingRefreshRef.current = true;
     const seq = ++seqRef.current;
     abortRef.current?.abort();
     const ctrl = new AbortController();
@@ -939,14 +937,17 @@ function SectionRepairDialog({
         return;
       }
       if (bindingResult.kind === "inconclusive") {
+        pendingRefreshRef.current = false;
         setStaleBinding("inconclusive");
         setConflict(false);
         setRemoveConfirm(false);
         setStatus("ready");
         setBusy(false);
+        onBindingStale(target.token);
         return;
       }
       if (bindingResult.kind === "notfound") {
+        pendingRefreshRef.current = false;
         setStaleBinding("gone");
         setConflict(false);
         setRemoveConfirm(false);
@@ -959,6 +960,7 @@ function SectionRepairDialog({
         bindingResult.anchorId.toLowerCase() !== target.group.anchor_id.toLowerCase() ||
         bindingResult.entry.target_anchor_id.toLowerCase() !== target.group.anchor_id.toLowerCase()
       ) {
+        pendingRefreshRef.current = false;
         setStaleBinding("moved");
         setConflict(false);
         setRemoveConfirm(false);
@@ -980,11 +982,13 @@ function SectionRepairDialog({
         permissions.read === true &&
         permissions.write === true;
       if (!canWrite) {
+        pendingRefreshRef.current = false;
         setSelectedAnchorId(null);
         setStatus("readonly");
         setBusy(false);
         return;
       }
+      pendingRefreshRef.current = false;
       setSelectedAnchorId((currentId) =>
         currentId && headingResult.headings.some((heading) => heading.anchor_id === currentId)
           ? currentId
@@ -1002,6 +1006,8 @@ function SectionRepairDialog({
         return;
       }
       setFeedback({ tone: "error", text: copy.unavailable });
+    } finally {
+      refreshInFlightRef.current = false;
     }
   }
 
@@ -1181,6 +1187,7 @@ function SectionRepairDialog({
   }
 
   function retryPending() {
+    if (busy || refreshInFlightRef.current) return;
     if (pendingRefreshRef.current) {
       void refreshData();
     } else {

@@ -146,6 +146,7 @@ function createSectionState(overrides = {}) {
     revokeTarget: false,
     headingsPending: 0,
     headingsStatus: 200,
+    headingsFailOnce: null,
     headingsDenied: new Set(),
     resolverPending: 0,
     resolverStatus: null,
@@ -153,6 +154,9 @@ function createSectionState(overrides = {}) {
     summaryStatus: 200,
     pageStatus: 200,
     pagePending: 0,
+    pageFailOnce: null,
+    holdNextPage: false,
+    heldPages: [],
     cursorConflictOnce: false,
     pageSize: 50,
     postStatus: null,
@@ -166,6 +170,8 @@ function createSectionState(overrides = {}) {
     permissionsOverride: {},
     permissionRequests: [],
     endlessScan: false,
+    holdNextNotes: false,
+    heldNotes: [],
     sourceWrite: true,
     nextLinkSeq: 1,
     requests: [],
@@ -261,6 +267,7 @@ function copyFor(lang) {
       cancel: "Cancel",
       repairRetargeted: "Section link retargeted.",
       repairRemoved: "Section link removed.",
+      repairWorking: "Saving…",
       jump: "Jump to heading",
       refreshChanged: "Section backlinks changed and were refreshed.",
       loadMore: "Load more",
@@ -288,8 +295,7 @@ function copyFor(lang) {
       captionTooLong: "캡션은 500자 이하여야 합니다.",
       repairStaleMoved: "이 링크는 이미 다른 섹션으로 이동했습니다. 닫고 다시 열어 확인하세요.",
       repairStaleGone: "이 링크는 더 이상 존재하지 않습니다.",
-      repairStaleInconclusive:
-        "현재 링크 연결을 확인하지 못했습니다. 닫고 다시 열어 재시도하세요.",
+      repairStaleInconclusive: "현재 링크 연결을 확인하지 못했습니다. 닫고 다시 열어 재시도하세요.",
       liveTitle: "현재 제목 사용",
       customCaption: "사용자 캡션 사용",
       captionLabel: "캡션",
@@ -307,6 +313,7 @@ function copyFor(lang) {
       cancel: "취소",
       repairRetargeted: "섹션 링크 대상을 변경했습니다.",
       repairRemoved: "섹션 링크를 삭제했습니다.",
+      repairWorking: "저장하는 중…",
       jump: "제목으로 이동",
       refreshChanged: "섹션 백링크가 바뀌어 새로고침했습니다.",
       loadMore: "더 불러오기",
@@ -534,6 +541,11 @@ async function handleSectionRoute(route, base, state) {
       state.headingsPending -= 1;
       return route.fulfill({ status: 202, json: pending() });
     }
+    if (noteId === TARGET && state.headingsFailOnce) {
+      const status = state.headingsFailOnce;
+      state.headingsFailOnce = null;
+      return fail(route, status, "Service unavailable");
+    }
     const noteRecord = base.notes.get(noteId);
     if (!noteRecord) return fail(route, 404, "Note not found or outside permitted scope");
     const headings =
@@ -615,6 +627,11 @@ async function handleSectionRoute(route, base, state) {
       state.pagePending -= 1;
       return route.fulfill({ status: 202, json: pending() });
     }
+    if (state.pageFailOnce) {
+      const status = state.pageFailOnce;
+      state.pageFailOnce = null;
+      return fail(route, status, "Service unavailable");
+    }
     const cursor = url.searchParams.get("cursor");
     if (state.cursorConflictOnce && cursor) {
       state.cursorConflictOnce = false;
@@ -668,6 +685,17 @@ async function handleSectionRoute(route, base, state) {
       next_cursor: hasMore ? `cursor-${anchorId}-${nextOffset}` : null,
       has_more: hasMore,
     };
+    if (state.holdNextPage) {
+      state.holdNextPage = false;
+      return new Promise((resolve) => {
+        state.heldPages.push(async () => {
+          try {
+            await route.fulfill({ json: payload });
+          } catch {}
+          resolve();
+        });
+      });
+    }
     return route.fulfill({ json: payload });
   }
   const createMatch = new RegExp(`^/api/notes/([^/]+)/section-links$`).exec(path);
@@ -869,6 +897,27 @@ async function withPage(browser, options, fn) {
       stats.externalRequests += 1;
       externalRequests.push(url.href);
       return route.abort();
+    }
+    if (request.method() === "GET" && url.pathname === "/api/notes" && state.holdNextNotes) {
+      state.holdNextNotes = false;
+      const snapshot = [...base.notes.values()].map((item) => ({
+        id: item.id,
+        workspace_id: item.workspace_id,
+        title: item.title,
+        rev: item.rev,
+        indexed: item.indexed,
+        updated: item.updated,
+        icon: item.icon,
+        cover: item.cover,
+      }));
+      return new Promise((resolve) => {
+        state.heldNotes.push(async () => {
+          try {
+            await route.fulfill({ json: snapshot });
+          } catch {}
+          resolve();
+        });
+      });
     }
     if ((await handleSectionRoute(route, base, state)) !== false) return;
     return base.serve(route);
@@ -1425,8 +1474,10 @@ async function main() {
                 (await dialog.locator(".section-heading-list").count()) === 0 &&
                 (await dialog.getByRole("button", { name: copy.createSectionLink }).count()) ===
                   0 &&
-                (await dialog.locator(".move-target").filter({ hasText: "Target page" }).count()) ===
-                  0,
+                (await dialog
+                  .locator(".move-target")
+                  .filter({ hasText: "Target page" })
+                  .count()) === 0,
               "focus refresh target scope loss clears picker",
             );
             assert.ok(!(await dialog.innerText()).includes("Selected page: Target page"));
@@ -1449,6 +1500,66 @@ async function main() {
             );
           },
         );
+      },
+    );
+
+    await scenario(
+      "delayed pre-denial notes list cannot restore a denied picker target until post-denial list confirms",
+      async () => {
+        for (const status of [403, 404]) {
+          await withPage(
+            browser,
+            { width: 1440, lang: "en", noteId: EDITOR },
+            async ({ page, base, state, copy }) => {
+              const dialog = await openDocumentLinkDialog(page, copy);
+              await dialog.getByRole("button", { name: copy.chooseSection, exact: true }).click();
+              await selectTargetInSectionPicker(dialog, copy, "Target page");
+              await dialog.locator(".section-heading-option").first().waitFor();
+              await dialog.locator(".section-heading-option").filter({ hasText: "Beta" }).click();
+              state.holdNextNotes = true;
+              await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+              await waitForCondition(
+                () => state.heldNotes.length === 1,
+                "held pre-denial notes list",
+              );
+              await page.waitForTimeout(80);
+              base.notes.delete(TARGET);
+              state.postStatus = status;
+              await dialog
+                .getByRole("button", { name: copy.createSectionLink, exact: true })
+                .click();
+              await dialog.getByRole("alert").filter({ hasText: copy.revoked }).waitFor();
+              assert.equal(
+                await dialog.locator(".move-target").filter({ hasText: "Target page" }).count(),
+                0,
+              );
+              const release = state.heldNotes.shift();
+              assert.ok(release);
+              await release();
+              await page.waitForTimeout(180);
+              assert.equal(
+                await dialog.locator(".move-target").filter({ hasText: "Target page" }).count(),
+                0,
+              );
+              assert.ok(!(await dialog.innerText()).includes("Selected page: Target page"));
+              assert.equal(
+                await dialog.locator(".move-target").filter({ hasText: "Alternate page" }).count(),
+                1,
+              );
+              base.notes.set(TARGET, note(TARGET, "Target page", TARGET_BODY, 4));
+              await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+              await waitForCondition(
+                async () =>
+                  (await dialog
+                    .locator(".move-target")
+                    .filter({ hasText: "Target page" })
+                    .count()) === 1,
+                "post-denial fresh notes list restores confirmed target",
+              );
+              state.postStatus = null;
+            },
+          );
+        }
       },
     );
 
@@ -1962,14 +2073,22 @@ async function main() {
                 .evaluateAll((nodes) => nodes.map((node) => node.dataset.sectionGroup));
               assert.deepEqual(groupIds, [ANCHORS.alpha, ANCHORS.ambiguous, ANCHORS.deleted]);
               assert.ok(
-                (await page
-                  .locator(`${contextRoot} .section-group[data-section-group="${ANCHORS.alpha}"] .section-group-meta`)
-                  .innerText()).includes(copy.sourcePages(2)),
+                (
+                  await page
+                    .locator(
+                      `${contextRoot} .section-group[data-section-group="${ANCHORS.alpha}"] .section-group-meta`,
+                    )
+                    .innerText()
+                ).includes(copy.sourcePages(2)),
               );
               assert.ok(
-                (await page
-                  .locator(`${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"] .section-group-meta`)
-                  .innerText()).includes(copy.sourcePages(1)),
+                (
+                  await page
+                    .locator(
+                      `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"] .section-group-meta`,
+                    )
+                    .innerText()
+                ).includes(copy.sourcePages(1)),
               );
               assert.equal(await page.locator(`${contextRoot} .section-entry`).count(), 0);
             },
@@ -2088,7 +2207,10 @@ async function main() {
             state.links.find((item) => item.id === LINKS.deletedA).version = 2;
             state.pagePending = 1;
             await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
-            await dialog.locator(".section-picker-status").filter({ hasText: copy.pendingHeading }).waitFor();
+            await dialog
+              .locator(".section-picker-status")
+              .filter({ hasText: copy.pendingHeading })
+              .waitFor();
             await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
             await waitForCondition(
               async () =>
@@ -2096,7 +2218,9 @@ async function main() {
                 (await dialog.getByRole("alert").count()) === 0,
               "patch pending refresh resumes binding lookup",
             );
-            const refreshedBeta = dialog.locator(".section-repair-anchor").filter({ hasText: "Beta" });
+            const refreshedBeta = dialog
+              .locator(".section-repair-anchor")
+              .filter({ hasText: "Beta" });
             assert.equal(await refreshedBeta.getAttribute("aria-pressed"), "true");
             await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
             await dialog.waitFor({ state: "hidden" });
@@ -2136,7 +2260,10 @@ async function main() {
             state.links.find((item) => item.id === LINKS.deletedA).version = 2;
             state.headingsPending = 1;
             await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
-            await dialog.locator(".section-picker-status").filter({ hasText: copy.pendingHeading }).waitFor();
+            await dialog
+              .locator(".section-picker-status")
+              .filter({ hasText: copy.pendingHeading })
+              .waitFor();
             await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
             await waitForCondition(
               async () =>
@@ -2152,6 +2279,184 @@ async function main() {
               deleteRequests().map((request) => request.body.expected_link_version),
               [1, 2],
             );
+          },
+        );
+      },
+    );
+
+    await scenario(
+      "repair refresh keeps conflict intent across 503 errors and ignores duplicate pending retries",
+      async () => {
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const group = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            await group.locator(".section-group-toggle").click();
+            await group.locator(".section-entry").first().waitFor();
+            await group.locator(".section-repair-button").first().click();
+            const dialog = page.locator(".section-repair-dialog");
+            await dialog.waitFor();
+            await dialog.locator(".section-repair-anchor").first().waitFor();
+            await dialog.locator(".section-repair-anchor").filter({ hasText: "Beta" }).click();
+            state.patchStatus = 409;
+            const patchRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "PATCH" &&
+                  req.path === `/api/notes/${SOURCE_A}/section-links/${LINKS.deletedA}`,
+              );
+            await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
+            await dialog.getByRole("alert").filter({ hasText: copy.conflict }).waitFor();
+            state.patchStatus = null;
+            state.links.find((item) => item.id === LINKS.deletedA).version = 2;
+            state.pagePending = 1;
+            state.pageFailOnce = 503;
+            await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
+            await dialog
+              .locator(".section-picker-status")
+              .filter({ hasText: copy.pendingHeading })
+              .waitFor();
+            await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
+            await waitForCondition(
+              async () =>
+                (await dialog.getByRole("button", { name: copy.retry, exact: true }).isEnabled()) &&
+                !(await dialog.getByRole("button", { name: copy.retry, exact: true }).isDisabled()),
+              "first retry 503 returns to enabled retry",
+            );
+            await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
+            await waitForCondition(
+              async () =>
+                (await dialog.locator(".section-repair-headings").count()) === 1 &&
+                (await dialog.getByRole("alert").count()) === 0,
+              "second retry resumes binding lookup after 503",
+            );
+            await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
+            await dialog.waitFor({ state: "hidden" });
+            assert.deepEqual(
+              patchRequests().map((request) => request.body.expected_link_version),
+              [1, 2],
+            );
+          },
+        );
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const group = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            await group.locator(".section-group-toggle").click();
+            await group.locator(".section-entry").first().waitFor();
+            await group.locator(".section-repair-button").first().click();
+            const dialog = page.locator(".section-repair-dialog");
+            await dialog.waitFor();
+            await dialog.locator(".section-repair-anchor").first().waitFor();
+            const deleteRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "DELETE" &&
+                  req.path === `/api/notes/${SOURCE_A}/section-links/${LINKS.deletedA}`,
+              );
+            state.deleteStatus = 409;
+            await dialog.getByRole("button", { name: copy.remove, exact: true }).click();
+            await dialog.getByRole("button", { name: copy.confirmRemove, exact: true }).click();
+            await dialog.getByRole("alert").filter({ hasText: copy.conflict }).waitFor();
+            state.deleteStatus = null;
+            state.links.find((item) => item.id === LINKS.deletedA).version = 2;
+            state.headingsPending = 1;
+            state.headingsFailOnce = 503;
+            await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
+            await dialog
+              .locator(".section-picker-status")
+              .filter({ hasText: copy.pendingHeading })
+              .waitFor();
+            await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
+            await waitForCondition(
+              async () =>
+                await dialog.getByRole("button", { name: copy.retry, exact: true }).isEnabled(),
+              "delete first retry 503 returns to enabled retry",
+            );
+            await dialog.getByRole("button", { name: copy.retry, exact: true }).click();
+            await waitForCondition(
+              async () =>
+                (await dialog.locator(".section-repair-headings").count()) === 1 &&
+                (await dialog.getByRole("alert").count()) === 0,
+              "delete second retry resumes binding lookup after 503",
+            );
+            await dialog.getByRole("button", { name: copy.remove, exact: true }).click();
+            await dialog.getByRole("button", { name: copy.confirmRemove, exact: true }).click();
+            await dialog.waitFor({ state: "hidden" });
+            assert.deepEqual(
+              deleteRequests().map((request) => request.body.expected_link_version),
+              [1, 2],
+            );
+          },
+        );
+        await withPage(
+          browser,
+          { width: 1440, lang: "en", noteId: TARGET },
+          async ({ page, state, copy }) => {
+            const contextRoot = await openConnections(page, 1440, copy);
+            await page.locator(`${contextRoot} .section-group`).first().waitFor();
+            const group = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            await group.locator(".section-group-toggle").click();
+            await group.locator(".section-entry").first().waitFor();
+            await group.locator(".section-repair-button").first().click();
+            const dialog = page.locator(".section-repair-dialog");
+            await dialog.waitFor();
+            await dialog.locator(".section-repair-anchor").first().waitFor();
+            await dialog.locator(".section-repair-anchor").filter({ hasText: "Beta" }).click();
+            state.patchStatus = 409;
+            await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
+            await dialog.getByRole("alert").filter({ hasText: copy.conflict }).waitFor();
+            state.patchStatus = null;
+            state.links.find((item) => item.id === LINKS.deletedA).version = 2;
+            state.pagePending = 1;
+            await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
+            await dialog
+              .locator(".section-picker-status")
+              .filter({ hasText: copy.pendingHeading })
+              .waitFor();
+            state.holdNextPage = true;
+            const retry = dialog.getByRole("button", { name: copy.retry, exact: true });
+            await retry.click();
+            await waitForCondition(() => state.heldPages.length === 1, "held retry page");
+            const retryPageRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "GET" &&
+                  req.path === `/api/notes/${TARGET}/section-backlinks` &&
+                  req.query.anchor === ANCHORS.deleted,
+              ).length;
+            const heldPageCount = retryPageRequests();
+            await retry.click();
+            await page.waitForTimeout(100);
+            assert.equal(retryPageRequests(), heldPageCount);
+            assert.equal(state.heldPages.length, 1);
+            const release = state.heldPages.shift();
+            assert.ok(release);
+            await release();
+            await waitForCondition(
+              async () =>
+                (await dialog.locator(".section-repair-headings").count()) === 1 &&
+                (await dialog.getByRole("alert").count()) === 0 &&
+                !(await dialog
+                  .getByRole("button", { name: copy.retarget, exact: true })
+                  .isDisabled()),
+              "duplicate retry does not hang saving state",
+            );
+            assert.ok(!(await dialog.innerText()).includes(copy.repairWorking));
+            const beta = dialog.locator(".section-repair-anchor").filter({ hasText: "Beta" });
+            assert.equal(await beta.getAttribute("aria-pressed"), "true");
           },
         );
       },
@@ -2539,12 +2844,31 @@ async function main() {
             await dialog.getByRole("button", { name: copy.retarget, exact: true }).click();
             await dialog.getByRole("alert").filter({ hasText: copy.conflict }).waitFor();
             state.patchStatus = null;
+            state.links.find((item) => item.id === LINKS.deletedA).version = 2;
+            const summariesBefore = requestCount(
+              state,
+              (req) =>
+                req.method === "GET" &&
+                req.path === `/api/notes/${TARGET}/section-backlinks` &&
+                !req.query.anchor,
+            );
             state.endlessScan = true;
             await dialog.getByRole("button", { name: copy.refresh, exact: true }).click();
             await dialog
               .getByRole("alert")
               .filter({ hasText: copy.repairStaleInconclusive })
               .waitFor();
+            await waitForCondition(
+              () =>
+                requestCount(
+                  state,
+                  (req) =>
+                    req.method === "GET" &&
+                    req.path === `/api/notes/${TARGET}/section-backlinks` &&
+                    !req.query.anchor,
+                ) > summariesBefore,
+              "inconclusive lookup revalidates parent summary",
+            );
             assert.equal(
               await dialog.getByRole("alert").filter({ hasText: copy.repairStaleGone }).count(),
               0,
@@ -2558,21 +2882,61 @@ async function main() {
               0,
             );
             assert.equal(patchRequests().length, 1);
-            assert.ok(
+            const deletedPages = () =>
               state.requests.filter(
                 (req) =>
                   req.method === "GET" &&
                   req.path === `/api/notes/${TARGET}/section-backlinks` &&
                   req.query.anchor === ANCHORS.deleted,
-              ).length >= 50,
-            );
+              );
+            assert.ok(deletedPages().length >= 50);
             await dialog
               .locator(".section-repair-actions")
               .getByRole("button", { name: copy.close, exact: true })
               .click();
             await dialog.waitFor({ state: "hidden" });
+            await waitForCondition(
+              async () => (await page.locator(`${contextRoot} .section-group`).count()) === 4,
+              "fresh parent summary after inconclusive scan",
+            );
             assert.equal(await page.locator(`${contextRoot} .section-group`).count(), 4);
             state.endlessScan = false;
+            const retired = page.locator(
+              `${contextRoot} .section-group[data-section-group="${ANCHORS.deleted}"]`,
+            );
+            await waitForCondition(
+              async () =>
+                (await retired.locator(".section-group-toggle").getAttribute("aria-expanded")) ===
+                "false",
+              "inconclusive lookup invalidated cached group page",
+            );
+            const pagesBeforeReopen = deletedPages().length;
+            await retired.locator(".section-group-toggle").click();
+            await retired.locator(".section-entry").first().waitFor();
+            await waitForCondition(
+              () => deletedPages().length > pagesBeforeReopen,
+              "reopen forces fresh group read",
+            );
+            await retired.locator(".section-repair-button").first().click();
+            const reopenedDialog = page.locator(".section-repair-dialog");
+            await reopenedDialog.waitFor();
+            await reopenedDialog.locator(".section-repair-anchor").first().waitFor();
+            const oldVersionText = await reopenedDialog.locator(".section-repair-old").innerText();
+            assert.ok(oldVersionText.includes("Link version 2"));
+            assert.ok(!oldVersionText.includes("Link version 1"));
+            const deleteRequests = () =>
+              state.requests.filter(
+                (req) =>
+                  req.method === "DELETE" &&
+                  req.path === `/api/notes/${SOURCE_A}/section-links/${LINKS.deletedA}`,
+              );
+            await reopenedDialog.getByRole("button", { name: copy.remove, exact: true }).click();
+            await reopenedDialog
+              .getByRole("button", { name: copy.confirmRemove, exact: true })
+              .click();
+            await reopenedDialog.waitFor({ state: "hidden" });
+            assert.equal(deleteRequests().length, 1);
+            assert.equal(deleteRequests()[0].body.expected_link_version, 2);
           },
         );
       },

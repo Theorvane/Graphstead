@@ -886,6 +886,8 @@ export function Blocks({
   documentKey,
   readOnly = false,
   notes = [],
+  notesRequestGenerationRef,
+  notesAppliedGeneration = 0,
   onSection,
   embeddedRef,
   slashHostRef,
@@ -901,6 +903,8 @@ export function Blocks({
   documentKey: string;
   readOnly?: boolean;
   notes?: NoteSummary[];
+  notesRequestGenerationRef?: React.MutableRefObject<number>;
+  notesAppliedGeneration?: number;
   onSection?: (value: string) => void;
   embeddedRef?: React.Ref<TemplateBlocksHandle>;
   slashHostRef?: React.RefObject<HTMLElement | null>;
@@ -1592,6 +1596,8 @@ export function Blocks({
         api={api}
         sectionLinkSource={sectionLinkSource}
         notes={notes}
+        notesRequestGenerationRef={notesRequestGenerationRef}
+        notesAppliedGeneration={notesAppliedGeneration}
         currentId={embedded ? `template:${documentKey}` : documentKey}
         onSelect={(target) => finishDocumentLink(target)}
         onClose={() => finishDocumentLink()}

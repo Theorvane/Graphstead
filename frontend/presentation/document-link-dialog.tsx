@@ -36,6 +36,8 @@ function errorStatus(error: unknown): number | undefined {
 export function DocumentLinkDialog({
   open,
   notes,
+  notesRequestGenerationRef,
+  notesAppliedGeneration = 0,
   currentId,
   onSelect,
   onClose,
@@ -46,6 +48,8 @@ export function DocumentLinkDialog({
 }: {
   open: boolean;
   notes: NoteSummary[];
+  notesRequestGenerationRef?: React.MutableRefObject<number>;
+  notesAppliedGeneration?: number;
   currentId?: string | null;
   onSelect: (note: NoteSummary) => void;
   onClose: () => void;
@@ -73,7 +77,7 @@ export function DocumentLinkDialog({
   const [busy, setBusy] = useState(false);
   const [conflict, setConflict] = useState(false);
   const [successLink, setSuccessLink] = useState<SectionLink | null>(null);
-  const [deniedTargets, setDeniedTargets] = useState<Set<string>>(() => new Set());
+  const [deniedTargets, setDeniedTargets] = useState<Map<string, number>>(() => new Map());
   const [feedback, setFeedback] = useState<{
     tone: "error" | "success" | "info";
     text: string;
@@ -82,7 +86,7 @@ export function DocumentLinkDialog({
   const headingCtrl = useRef<AbortController | null>(null);
   const createCtrl = useRef<AbortController | null>(null);
   const featureCtrl = useRef<AbortController | null>(null);
-  const notesRef = useRef(notes);
+
   const activeTarget = target && notes.some((note) => note.id === target.id) ? target : null;
 
   const featureAvailable = Boolean(
@@ -172,19 +176,21 @@ export function DocumentLinkDialog({
   }, [sectionLinkSource?.noteId, sectionLinkSource?.rev]);
 
   useEffect(() => {
-    if (notesRef.current === notes) return;
-    notesRef.current = notes;
-    setDeniedTargets((previous) => (previous.size > 0 ? new Set() : previous));
-  }, [notes]);
+    if (deniedTargets.size === 0) return;
+    const next = new Map(deniedTargets);
+    let changed = false;
+    for (const [noteId, deniedAt] of deniedTargets) {
+      if (notesAppliedGeneration > deniedAt && notes.some((note) => note.id === noteId)) {
+        next.delete(noteId);
+        changed = true;
+      }
+    }
+    if (changed) setDeniedTargets(next);
+  }, [notes, notesAppliedGeneration, deniedTargets]);
 
   useEffect(() => {
     if (!open || !target) return;
     if (notes.some((note) => note.id === target.id)) return;
-    headingSeq.current += 1;
-    headingCtrl.current?.abort();
-    headingCtrl.current = null;
-    createCtrl.current?.abort();
-    createCtrl.current = null;
     clearSectionState();
     setBusy(false);
     setFeedback(null);
@@ -223,6 +229,15 @@ export function DocumentLinkDialog({
     setSuccessLink(null);
     setLabelMode("live");
     setCaption("");
+  }
+
+  function denyTarget(noteId: string) {
+    const deniedAt = notesRequestGenerationRef?.current ?? notesAppliedGeneration;
+    setDeniedTargets((previous) => {
+      const next = new Map(previous);
+      next.set(noteId, deniedAt);
+      return next;
+    });
   }
 
   function selectTarget(note: NoteSummary) {
@@ -275,7 +290,7 @@ export function DocumentLinkDialog({
       if (seq !== headingSeq.current || ctrl.signal.aborted) return;
       const status = errorStatus(error);
       if (status === 401 || status === 403 || status === 404) {
-        setDeniedTargets((previous) => new Set(previous).add(note.id));
+        denyTarget(note.id);
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;
@@ -308,7 +323,7 @@ export function DocumentLinkDialog({
         sourceNote.deleted ||
         sourceNote.rev < 1
       ) {
-        setDeniedTargets((previous) => new Set(previous).add(target.id));
+        denyTarget(target.id);
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         setBusy(false);
@@ -322,7 +337,7 @@ export function DocumentLinkDialog({
         return;
       }
       if (!("headings" in result) || result.note_id !== target.id) {
-        setDeniedTargets((previous) => new Set(previous).add(target.id));
+        denyTarget(target.id);
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         setBusy(false);
@@ -343,7 +358,7 @@ export function DocumentLinkDialog({
       setBusy(false);
       const status = errorStatus(error);
       if (status === 401 || status === 403 || status === 404) {
-        setDeniedTargets((previous) => new Set(previous).add(target.id));
+        denyTarget(target.id);
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;
@@ -417,7 +432,7 @@ export function DocumentLinkDialog({
         return;
       }
       if (status === 401 || status === 403 || status === 404) {
-        setDeniedTargets((previous) => new Set(previous).add(target.id));
+        denyTarget(target.id);
         clearSectionState();
         setFeedback({ tone: "error", text: copy.revoked });
         return;

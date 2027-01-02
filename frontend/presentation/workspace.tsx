@@ -630,6 +630,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     [authBusy, setAuthBusy] = useState(false),
     [loginError, setLoginError] = useState(""),
     [notes, setNotes] = useState<NoteSummary[]>([]),
+    [notesAppliedGeneration, setNotesAppliedGeneration] = useState(0),
     [notesRefreshBusy, setNotesRefreshBusy] = useState(false),
     [notesRefreshError, setNotesRefreshError] = useState<string | null>(null),
     [saving, setSaving] = useState(false),
@@ -811,6 +812,7 @@ export function App({ createClient }: { createClient: ClientFactory }) {
     contextEpoch = useRef(0),
     clearEpoch = useRef(0),
     notesRefreshSeq = useRef(0),
+    notesRequestGenerationRef = useRef(0),
     collectionListSeq = useRef(0),
     selectionReplacementPending = useRef(false),
     pendingCollectionIds = useRef(new Set<string>()),
@@ -1352,12 +1354,14 @@ export function App({ createClient }: { createClient: ClientFactory }) {
   }, [csrf]);
   async function readNotes(safeError?: string) {
     const seq = ++notesRefreshSeq.current;
+    notesRequestGenerationRef.current = seq;
     const wsId = workspaceIdRef.current;
     const epoch = clearEpoch.current;
     try {
       const list = await api("/notes");
       if (notesRefreshCurrent(seq, wsId, epoch)) {
         setNotes(list);
+        setNotesAppliedGeneration(seq);
         setNotesRefreshError(null);
       }
       return list;
@@ -8442,6 +8446,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         api={api}
                         readOnly={!canEditNote}
                         notes={notes}
+                        notesRequestGenerationRef={notesRequestGenerationRef}
+                        notesAppliedGeneration={notesAppliedGeneration}
                         onSection={setSection}
                         headingOutline={headingOutline}
                         headingFolded={headingFoldSet}
@@ -8458,6 +8464,8 @@ export function App({ createClient }: { createClient: ClientFactory }) {
                         api={api}
                         readOnly={!canEditNote}
                         notes={notes}
+                        notesRequestGenerationRef={notesRequestGenerationRef}
+                        notesAppliedGeneration={notesAppliedGeneration}
                         onSection={setSection}
                         sectionLinkSource={sectionLinkSource}
                       />
