@@ -34,6 +34,7 @@ from . import voice_api
 from . import meetings_api
 from . import awareness_api
 from . import saved_searches_api
+from . import heading_anchors_api
 from . import knowledge_service
 from . import knowledge_adoption
 from .knowledge_artifacts import AdoptionPolicyError, DerivedArtifactError
@@ -1055,6 +1056,7 @@ voice_api.register_voice_api(app,current,write_guard)
 meetings_api.register_meetings_api(app,current,write_guard)
 awareness_api.register_awareness_api(app,current,write_guard,registry=awareness_runtime.registry)
 saved_searches_api.register_saved_searches_api(app,current,write_guard)
+heading_anchors_api.register_heading_anchors_api(app,current,write_guard)
 from .trash_api import register_trash_api
 register_trash_api(app,current,write_guard)
 from .version_api import register_version_api

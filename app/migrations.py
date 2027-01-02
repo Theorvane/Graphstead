@@ -1391,3 +1391,10 @@ CREATE INDEX IF NOT EXISTS saved_searches_owner_order
   ON saved_searches(workspace_id,owner_user_id,updated_at DESC);
 ''')
         c.execute('INSERT INTO schema_migrations(version) VALUES (45)')
+    if 46 not in done:
+        from .heading_anchor_store import migrate_v46
+        migrate_v46(c)
+        c.execute('INSERT INTO schema_migrations(version) VALUES (46)')
+    else:
+        from .heading_anchor_store import continue_backfill_in_transaction
+        continue_backfill_in_transaction(c)
